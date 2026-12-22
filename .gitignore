@@ -1,0 +1,6 @@
+/dist/
+/flags
+/flags.exe
+/flags.conf
+/flags.json
+node_modules/
