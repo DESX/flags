@@ -80,7 +80,8 @@ another address on a network you trust.
 
 ## Build from source
 
-You need Go 1.22 or later, and nothing else.
+You need Go 1.22 or later, and nothing else. For macOS binaries use Go 1.24 or
+later; recent macOS versions refuse to start programs built with older ones.
 
 ```sh
 go build .            # this computer
