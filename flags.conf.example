@@ -1,0 +1,18 @@
+# Sample settings for flags. Every line is optional.
+# Copy this file to "flags.conf" in the folder you start flags from,
+# or pass it explicitly: flags --config path/to/file
+# Command-line flags override what is written here.
+
+# Address to listen on. "localhost" means this computer only.
+# "0.0.0.0" lets other computers connect; there is no login, so take care.
+bind = localhost
+
+# Port to use. If it is busy, the next free one is taken.
+port = 8080
+
+# Where your flags are saved. Relative paths start at this file's folder.
+# Leave it commented out to use your user config folder.
+# data = C:\Users\me\Documents\flags.json
+
+# Open the web browser on start: true or false.
+open_browser = true
