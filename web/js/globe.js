@@ -1,0 +1,451 @@
+// Everything that touches Cesium. The rest of the app sees plain degrees and
+// flag ids only.
+
+import { addBaseLayers } from "./basemap.js";
+import { densify, globalGrid, gridStep, linesFromGeoJSON, localGrid, roundDegrees } from "./geo.js";
+
+const Cesium = window.Cesium;
+
+const COLORS = { space: "#060a12", globe: "#0e1828", grid: "#6f9fd8", coast: "#7fd4ff" };
+const FULL_VIEW = 14_500_000; // metres; the whole globe
+const FLAT_WORLD_WIDTH = 40_100_000;
+const CLOSE_VIEW = 3_000_000; // flying to a flag comes at least this close
+const DRAG_START_PIXELS = 4;
+
+export class GlobeMap {
+  /**
+   * callbacks: onSelect(id or ""), onPlace({lat, lon}), onMove(id, {lat, lon}),
+   * onDrag(id, {lat, lon}), onHover({lat, lon} or null), onError(message)
+   */
+  constructor(container, callbacks) {
+    this.callbacks = callbacks;
+    this.placing = false;
+    this.flags = new Map(); // id -> { flag, billboard, label }
+    this.selectedId = "";
+    this.drag = null;
+
+    Cesium.CreditDisplay.cesiumCredit = new Cesium.Credit("CesiumJS");
+    this.widget = new Cesium.CesiumWidget(container, {
+      // A fixed date: nothing here depends on the time, and Cesium loads a data
+      // file of Earth's orientation per period. Only this period is bundled.
+      clock: new Cesium.Clock({
+        currentTime: Cesium.JulianDate.fromIso8601("2025-08-01T12:00:00Z"),
+        shouldAnimate: false,
+      }),
+      baseLayer: false,
+      skyBox: false,
+      skyAtmosphere: false,
+      requestRenderMode: true,
+      maximumRenderTimeChange: Infinity,
+      showRenderLoopErrors: false,
+      creditContainer: document.createElement("div"), // credited on the About page
+      mapProjection: new Cesium.GeographicProjection(),
+      mapMode2D: Cesium.MapMode2D.INFINITE_SCROLL, // north stays up
+    });
+    const scene = (this.scene = this.widget.scene);
+    this.camera = scene.camera;
+    scene.backgroundColor = Cesium.Color.fromCssColorString(COLORS.space);
+    scene.fog.enabled = false;
+    scene.globe.baseColor = Cesium.Color.fromCssColorString(COLORS.globe);
+    scene.globe.showGroundAtmosphere = false;
+    scene.renderError.addEventListener((_, error) => {
+      console.error(error);
+      callbacks.onError("The map stopped drawing. Reload the page to try again.");
+    });
+    const controller = scene.screenSpaceCameraController;
+    controller.minimumZoomDistance = 300;
+    controller.maximumZoomDistance = 40_000_000;
+
+    addBaseLayers(Cesium, scene);
+
+    this.gridLines = scene.primitives.add(new Cesium.PolylineCollection());
+    this.fineGridLines = scene.primitives.add(new Cesium.PolylineCollection());
+    this.coastLines = scene.primitives.add(new Cesium.PolylineCollection());
+    this.billboards = scene.primitives.add(new Cesium.BillboardCollection({ scene }));
+    this.labels = scene.primitives.add(new Cesium.LabelCollection({ scene }));
+    this.#addLines(this.gridLines, globalGrid(), COLORS.grid, 0.3);
+
+    this.camera.percentageChanged = 0.1;
+    this.camera.changed.addEventListener(() => this.#updateFineGrid());
+    this.camera.moveEnd.addEventListener(() => this.#updateFineGrid());
+    this.#listen();
+    this.camera.setView({ destination: Cesium.Cartesian3.fromDegrees(10, 25, FULL_VIEW) });
+    this.#wake();
+  }
+
+  async loadCoastline(url) {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error("The coastline data could not be loaded.");
+    const lines = linesFromGeoJSON(await response.json()).map((line) => densify(line, 1));
+    this.#addLines(this.coastLines, lines, COLORS.coast, 0.85, 1.4);
+    this.#wake();
+  }
+
+  // ---- flags ----
+
+  /** Shows exactly these flags: [{ id, name, lat, lon, color }]. */
+  setFlags(flags) {
+    const keep = new Set(flags.map((f) => f.id));
+    for (const [id, entry] of this.flags) {
+      if (keep.has(id)) continue;
+      this.billboards.remove(entry.billboard);
+      this.labels.remove(entry.label);
+      this.flags.delete(id);
+    }
+    for (const flag of flags) {
+      let entry = this.flags.get(flag.id);
+      if (!entry) {
+        entry = {
+          billboard: this.billboards.add({
+            id: flag.id,
+            horizontalOrigin: Cesium.HorizontalOrigin.LEFT,
+            verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
+            pixelOffset: new Cesium.Cartesian2(-ICON.poleX, ICON.height - ICON.baseY),
+            scale: 1 / ICON.pixelRatio,
+          }),
+          label: this.labels.add({
+            id: flag.id,
+            font: "600 26px system-ui, 'Segoe UI', sans-serif",
+            scale: 0.5,
+            style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+            outlineColor: Cesium.Color.fromCssColorString(COLORS.space),
+            outlineWidth: 6,
+            horizontalOrigin: Cesium.HorizontalOrigin.LEFT,
+            verticalOrigin: Cesium.VerticalOrigin.CENTER,
+            pixelOffset: new Cesium.Cartesian2(ICON.width - ICON.poleX + 3, ICON.labelY - ICON.baseY),
+          }),
+        };
+        this.flags.set(flag.id, entry);
+      }
+      entry.flag = flag;
+      this.#styleFlag(entry);
+      if (this.drag?.id !== flag.id) this.#positionFlag(entry, flag);
+    }
+    this.#wake();
+  }
+
+  select(id) {
+    const previous = this.flags.get(this.selectedId);
+    this.selectedId = id;
+    for (const entry of [previous, this.flags.get(id)]) if (entry) this.#styleFlag(entry);
+    this.#wake();
+  }
+
+  #styleFlag({ flag, billboard, label }) {
+    const selected = flag.id === this.selectedId;
+    const key = `flag-${flag.color}-${selected}`;
+    if (billboard.image !== key) billboard.setImage(key, drawIcon(flag.color, selected));
+    if (label.text !== flag.name) label.text = flag.name;
+    label.fillColor = Cesium.Color.fromCssColorString(selected ? "#ffffff" : "#c9d6e6");
+  }
+
+  #positionFlag({ billboard, label }, { lat, lon }) {
+    billboard.position = label.position = Cesium.Cartesian3.fromDegrees(lon, lat);
+  }
+
+  // ---- camera ----
+
+  get mode() {
+    return this.scene.mode === Cesium.SceneMode.SCENE2D ? "2d" : "3d";
+  }
+
+  /** Roughly how many metres of ground the view is tall. */
+  #viewSize() {
+    if (this.mode === "3d") return this.camera.positionCartographic.height;
+    const { top, bottom } = this.camera.frustum;
+    return top - bottom;
+  }
+
+  flyTo({ lat, lon }) {
+    this.#fly(lon, lat, Math.min(this.#viewSize(), CLOSE_VIEW), 1);
+  }
+
+  showAll() {
+    if (this.mode === "2d") this.#fly(0, 0, this.#flatWorldSize(), 1);
+    else this.#fly(this.#center().lon, 25, FULL_VIEW, 1);
+  }
+
+  /** factor below 1 zooms in, above 1 zooms out. */
+  zoom(factor) {
+    // Quick repeated presses build on where the last one is still heading.
+    const from = this.zoomGoal ?? { ...this.#center(), size: this.#viewSize() };
+    const largest = this.mode === "2d" ? this.#flatWorldSize() : FULL_VIEW * 2;
+    const goal = { ...from, size: Cesium.Math.clamp(from.size * factor, 500, largest) };
+    this.#fly(goal.lon, goal.lat, goal.size, 0.35);
+    this.zoomGoal = goal;
+  }
+
+  /**
+   * While the pointer stays put, Cesium keeps zooming towards the spot it was
+   * over at the first wheel turn. Once the camera has been moved by other
+   * means that spot is stale, so make it look again.
+   */
+  #forgetZoomAnchor() {
+    const start = this.scene.screenSpaceCameraController._zoomMouseStart; // no public way
+    if (start) start.x = -1;
+  }
+
+  #fly(lon, lat, size, duration) {
+    this.#forgetZoomAnchor();
+    this.camera.cancelFlight();
+    this.zoomGoal = null;
+    const done = () => (this.zoomGoal = null);
+    this.camera.flyTo({ destination: this.#destination(lon, lat, size), duration, complete: done, cancel: done });
+    this.#wake(duration * 1000 + 500);
+  }
+
+  #destination(lon, lat, size) {
+    // In 2D Cesium uses the height as the width of the view.
+    const { clientWidth: w, clientHeight: h } = this.widget.canvas;
+    const height = this.mode === "2d" ? size * Math.max(1, w / h) : size;
+    return Cesium.Cartesian3.fromDegrees(lon, lat, height);
+  }
+
+  /** The view size at which the whole flat map fits. */
+  #flatWorldSize() {
+    const { clientWidth: w, clientHeight: h } = this.widget.canvas;
+    return Math.max(FLAT_WORLD_WIDTH / 2, (FLAT_WORLD_WIDTH * h) / w);
+  }
+
+  /** What the middle of the view looks at, or the point below the camera. */
+  #center() {
+    const { clientWidth: w, clientHeight: h } = this.widget.canvas;
+    const middle = this.#toDegrees(new Cesium.Cartesian2(w / 2, h / 2));
+    if (middle) return middle;
+    const { latitude, longitude } = this.camera.positionCartographic;
+    return { lat: Cesium.Math.toDegrees(latitude), lon: Cesium.Math.toDegrees(longitude) };
+  }
+
+  setMode(mode) {
+    if (mode === this.mode) return;
+    this.cancelDrag();
+    const { lat, lon } = this.#center();
+    const size = Math.min(this.#viewSize(), FULL_VIEW);
+    this.camera.cancelFlight();
+    if (mode === "2d") this.scene.morphTo2D(0);
+    else this.scene.morphTo3D(0);
+    this.camera.setView({ destination: this.#destination(lon, lat, size) });
+    this.#forgetZoomAnchor();
+    this.#wake();
+  }
+
+  // ---- pointer ----
+
+  setPlacing(on) {
+    this.placing = on;
+    this.#setCursor(on ? "crosshair" : "");
+  }
+
+  /** Puts a flag being dragged back. Returns whether there was one. */
+  cancelDrag() {
+    const drag = this.drag;
+    if (!drag) return false;
+    this.drag = null;
+    this.scene.screenSpaceCameraController.enableInputs = true;
+    const entry = this.flags.get(drag.id);
+    if (entry) this.#positionFlag(entry, entry.flag);
+    this.#setCursor("");
+    this.#wake();
+    return drag.moved;
+  }
+
+  #listen() {
+    const events = new Cesium.ScreenSpaceEventHandler(this.widget.canvas);
+    const on = (type, handler) => events.setInputAction(handler, Cesium.ScreenSpaceEventType[type]);
+
+    on("LEFT_CLICK", ({ position }) => {
+      if (!this.placing) return this.callbacks.onSelect(this.#flagAt(position));
+      const where = this.#toDegrees(position);
+      if (where) this.callbacks.onPlace(where);
+    });
+
+    on("LEFT_DOWN", ({ position }) => {
+      const id = this.placing ? "" : this.#flagAt(position);
+      if (!id) return;
+      // Remember where the flag was gripped, so it does not jump on moving.
+      const base = this.screenPosition(id);
+      this.drag = {
+        id,
+        start: Cesium.Cartesian2.clone(position),
+        grip: base ? { x: base.x - position.x, y: base.y - position.y } : { x: 0, y: 0 },
+        moved: false,
+        where: null,
+      };
+      this.scene.screenSpaceCameraController.enableInputs = false;
+    });
+
+    on("MOUSE_MOVE", ({ endPosition }) => {
+      const drag = this.drag;
+      if (!drag) return this.#hover(endPosition);
+      if (!drag.moved && Cesium.Cartesian2.distance(drag.start, endPosition) < DRAG_START_PIXELS) return;
+      drag.moved = true;
+      this.#setCursor("grabbing");
+      const where = this.#toDegrees(
+        new Cesium.Cartesian2(endPosition.x + drag.grip.x, endPosition.y + drag.grip.y));
+      const entry = this.flags.get(drag.id);
+      if (!where || !entry) return;
+      drag.where = where;
+      this.#positionFlag(entry, where);
+      this.callbacks.onDrag(drag.id, where);
+      this.callbacks.onHover(where);
+      this.#wake();
+    });
+
+    on("LEFT_UP", () => {
+      const drag = this.drag;
+      if (!drag) return;
+      this.drag = null;
+      this.scene.screenSpaceCameraController.enableInputs = true;
+      this.#setCursor("");
+      if (drag.where) this.callbacks.onMove(drag.id, drag.where);
+    });
+
+    this.widget.canvas.addEventListener("pointerleave", () => this.callbacks.onHover(null));
+  }
+
+  #hover(position) {
+    this.hoverPosition = Cesium.Cartesian2.clone(position, this.hoverPosition);
+    if (this.hoverPending) return;
+    this.hoverPending = true;
+    requestAnimationFrame(() => {
+      this.hoverPending = false;
+      this.callbacks.onHover(this.#toDegrees(this.hoverPosition));
+      if (!this.placing && !this.drag) this.#setCursor(this.#flagAt(this.hoverPosition) ? "pointer" : "");
+    });
+  }
+
+  #setCursor(cursor) {
+    this.widget.canvas.style.cursor = cursor;
+  }
+
+  #flagAt(position) {
+    const picked = this.scene.pick(position, 7, 7);
+    return this.flags.has(picked?.id) ? picked.id : "";
+  }
+
+  #toDegrees(position) {
+    const point = this.camera.pickEllipsoid(position, this.scene.globe.ellipsoid);
+    if (!point) return null;
+    const { latitude, longitude } = Cesium.Cartographic.fromCartesian(point);
+    return {
+      lat: roundDegrees(Cesium.Math.toDegrees(latitude)),
+      lon: roundDegrees(Cesium.Math.toDegrees(longitude)),
+    };
+  }
+
+  /** Where the foot of a flag is within the map area, or null. */
+  screenPosition(id) {
+    const entry = this.flags.get(id);
+    if (!entry) return null;
+    const p = Cesium.SceneTransforms.worldToWindowCoordinates(this.scene, entry.billboard.position);
+    return p ? { x: p.x, y: p.y } : null;
+  }
+
+  // ---- drawing ----
+
+  #addLines(collection, lines, color, alpha, width = 1) {
+    const material = Cesium.Material.fromType("Color", {
+      color: Cesium.Color.fromCssColorString(color).withAlpha(alpha),
+    });
+    for (const line of lines) {
+      collection.add({ positions: Cesium.Cartesian3.fromDegreesArray(line.flat()), width, material });
+    }
+  }
+
+  /** The visible area in degrees, or null. West may exceed east. */
+  #viewRectangle() {
+    const { toDegrees } = Cesium.Math;
+    if (this.mode === "2d") {
+      // Cesium gives up near the edges of the flat map, but there it is simple.
+      const { latitude, longitude } = this.camera.positionCartographic;
+      const { left, right, top, bottom } = this.camera.frustum;
+      const perMetre = 1 / Cesium.Ellipsoid.WGS84.maximumRadius;
+      if (right - left > FLAT_WORLD_WIDTH) return null;
+      const wrap = (lon) => (lon < -180 ? lon + 360 : lon > 180 ? lon - 360 : lon);
+      return {
+        west: wrap(toDegrees(longitude + left * perMetre)),
+        east: wrap(toDegrees(longitude + right * perMetre)),
+        south: Math.max(-90, toDegrees(latitude + bottom * perMetre)),
+        north: Math.min(90, toDegrees(latitude + top * perMetre)),
+      };
+    }
+    const view = this.camera.computeViewRectangle(this.scene.globe.ellipsoid);
+    return view ? {
+      west: toDegrees(view.west), east: toDegrees(view.east),
+      south: toDegrees(view.south), north: toDegrees(view.north),
+    } : null;
+  }
+
+  #updateFineGrid() {
+    const view = this.#viewRectangle();
+    const step = view ? gridStep(this.#viewSize() / 111_000) : Infinity;
+    const lines = view ? localGrid(view, step) : [];
+    // The first point of each line and the step identify the grid well enough.
+    const key = `${step}:${lines.length}:${lines[0]}:${lines.at(-1)}`;
+    if (key === this.fineGridKey) return;
+    this.fineGridKey = key;
+    this.fineGridLines.removeAll();
+    this.#addLines(this.fineGridLines, lines, COLORS.grid, 0.16);
+    this.#wake();
+  }
+
+  /**
+   * Cesium only draws on request, to leave the computer idle otherwise. Icons
+   * and globe tiles finish loading a little later, so keep drawing for a bit.
+   */
+  #wake(ms = 1000) {
+    this.scene.requestRenderMode = false;
+    this.awakeUntil = Math.max(this.awakeUntil ?? 0, performance.now() + ms);
+    clearTimeout(this.sleepTimer);
+    this.sleepTimer = setTimeout(() => {
+      this.scene.requestRenderMode = true;
+      this.scene.requestRender();
+    }, this.awakeUntil - performance.now());
+  }
+}
+
+// ---- flag icon ----
+
+// In CSS pixels: the pole's foot is at (poleX, baseY).
+const ICON = { width: 25, height: 34, poleX: 5, baseY: 30, labelY: 10, pixelRatio: 3 };
+const icons = new Map();
+
+function drawIcon(color, selected) {
+  const key = `${color}-${selected}`;
+  if (icons.has(key)) return icons.get(key);
+  const canvas = document.createElement("canvas");
+  canvas.width = ICON.width * ICON.pixelRatio;
+  canvas.height = ICON.height * ICON.pixelRatio;
+  const c = canvas.getContext("2d");
+  c.scale(ICON.pixelRatio, ICON.pixelRatio);
+  c.lineJoin = c.lineCap = "round";
+  const { poleX: x, baseY } = ICON;
+  const edge = selected ? "#ffffff" : COLORS.space;
+
+  c.beginPath(); // the exact spot
+  c.arc(x, baseY, selected ? 3 : 2.2, 0, Math.PI * 2);
+  c.fillStyle = selected ? "#ffffff" : color;
+  c.fill();
+
+  const pole = () => { c.beginPath(); c.moveTo(x, baseY); c.lineTo(x, 3); };
+  const cloth = () => {
+    c.beginPath();
+    c.moveTo(x, 3);
+    c.bezierCurveTo(x + 6, 0.5, x + 11, 6, x + 18, 3.5);
+    c.lineTo(x + 18, 14);
+    c.bezierCurveTo(x + 11, 16.5, x + 6, 11, x, 14);
+    c.closePath();
+  };
+  c.strokeStyle = edge;
+  c.lineWidth = 4;
+  pole(); c.stroke();
+  c.lineWidth = selected ? 3.4 : 2;
+  cloth(); c.stroke();
+  c.strokeStyle = selected ? COLORS.space : "#dfe8f3";
+  c.lineWidth = 1.7;
+  pole(); c.stroke();
+  c.fillStyle = color;
+  cloth(); c.fill();
+  icons.set(key, canvas);
+  return canvas;
+}

@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>flags</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="app.css">
+  <script src="vendor/cesium/Cesium.js" defer></script>
+  <script src="js/app.js" type="module"></script>
+</head>
+<body>
+  <aside id="pane">
+    <header>
+      <button id="add-flag" class="primary" type="button">Add flag</button>
+      <button id="new-set" type="button" title="A set holds flags">New set</button>
+      <button id="new-folder" type="button" title="A folder holds sets and other folders">New folder</button>
+    </header>
+
+    <div id="tree" role="tree" aria-label="Folders, sets and flags" tabindex="0"></div>
+
+    <div id="empty" hidden>
+      <p><strong>No flags yet</strong></p>
+      <p>Choose <em>Add flag</em>, then click anywhere on the globe.</p>
+      <button id="empty-add" class="primary" type="button">Place your first flag</button>
+      <p class="hint">Flags live in sets, and sets can go in folders. You can sort that out later.</p>
+    </div>
+
+    <form id="details" hidden autocomplete="off">
+      <h2 id="details-name"></h2>
+      <div class="fields">
+        <label>Latitude <input id="lat" inputmode="text" spellcheck="false" aria-describedby="details-note"></label>
+        <label>Longitude <input id="lon" inputmode="text" spellcheck="false" aria-describedby="details-note"></label>
+      </div>
+      <p id="details-note" class="hint" role="status"></p>
+      <button type="submit" class="visually-hidden" tabindex="-1">Apply</button>
+    </form>
+
+    <footer>
+      <button id="import" type="button">Import</button>
+      <a id="export" class="button" href="/api/export" download="flags-export.json">Export</a>
+      <a id="about" href="/licenses" target="_blank" rel="noopener">Licences</a>
+      <input id="import-file" type="file" accept=".json,application/json" hidden>
+    </footer>
+  </aside>
+
+  <main id="stage">
+    <div id="map"></div>
+    <div id="placing" class="panel" role="status" hidden>
+      <span id="placing-text">Click the map to place a flag</span>
+      <label id="placing-choice">in <select id="placing-set"></select></label>
+      <button id="placing-cancel" type="button">Cancel <kbd>Esc</kbd></button>
+    </div>
+    <div id="view" class="panel" role="group" aria-label="View">
+      <button id="view-3d" type="button" aria-pressed="true">Globe</button>
+      <button id="view-2d" type="button" aria-pressed="false">Flat map</button>
+    </div>
+    <div id="zoom" class="panel" role="group" aria-label="Zoom">
+      <button id="zoom-in" type="button" title="Zoom in" aria-label="Zoom in">+</button>
+      <button id="zoom-out" type="button" title="Zoom out" aria-label="Zoom out">&minus;</button>
+      <button id="zoom-all" type="button" title="Show the whole world" aria-label="Show the whole world">&#8857;</button>
+    </div>
+    <output id="position"></output>
+    <div id="toast" class="panel" role="status" hidden>
+      <span id="toast-text"></span>
+      <button id="toast-undo" type="button">Undo</button>
+      <button id="toast-close" type="button" aria-label="Close">&times;</button>
+    </div>
+  </main>
+
+  <div id="menu" class="panel" role="menu" hidden></div>
+
+  <dialog id="move-dialog">
+    <form method="dialog">
+      <h2 id="move-title"></h2>
+      <select id="move-target" size="8" aria-labelledby="move-title"></select>
+      <div class="dialog-buttons">
+        <button value="cancel" formnovalidate>Cancel</button>
+        <button value="ok" class="primary">Move</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="import-dialog">
+    <form method="dialog">
+      <h2>Import flags</h2>
+      <p id="import-summary"></p>
+      <div class="dialog-buttons">
+        <button value="cancel">Cancel</button>
+        <button value="replace">Replace everything</button>
+        <button value="merge" class="primary" autofocus>Add to mine</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
