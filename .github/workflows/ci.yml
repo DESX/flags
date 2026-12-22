@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
+      - run: go vet ./...
+      # On Linux this includes the browser test, using the runner's own Chrome.
+      - run: go test -count=1 -v ./...
+      - run: node --test
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows, arch: amd64, file: flags-windows-amd64.exe }
+          - { os: windows, arch: arm64, file: flags-windows-arm64.exe }
+          - { os: linux, arch: amd64, file: flags-linux-amd64 }
+          - { os: linux, arch: arm64, file: flags-linux-arm64 }
+          - { os: darwin, arch: amd64, file: flags-darwin-amd64 }
+          - { os: darwin, arch: arm64, file: flags-darwin-arm64 }
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: scripts/build.sh ${{ matrix.os }} ${{ matrix.arch }}
+      - name: Check that the binary is static
+        if: matrix.os == 'linux'
+        run: file dist/${{ matrix.file }} | tee /dev/stderr | grep -q 'statically linked'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.file }}
+          path: dist/${{ matrix.file }}
+          if-no-files-found: error
+
+  # The same Linux binary has to start on bare images of each family.
+  linux-distributions:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:24.04", "rockylinux/rockylinux:9", "almalinux:9", "redhat/ubi9"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: flags-linux-amd64
+          path: dist
+      - name: Serve from ${{ matrix.image }}
+        run: |
+          chmod +x dist/flags-linux-amd64
+          docker run -d --name flags --network host -v "$PWD/dist:/app:ro" ${{ matrix.image }} /app/flags-linux-amd64
+          for i in $(seq 20); do
+            if curl -fsS http://localhost:8080/ | grep '<title>flags</title>'; then docker logs flags; exit 0; fi
+            sleep 0.5
+          done
+          docker logs flags
+          exit 1
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [test, build, linux-distributions]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum flags-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes --verify-tag flags-* SHA256SUMS
