@@ -1,0 +1,466 @@
+//go:build !windows
+
+package e2e
+
+import (
+	"bufio"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// findBrowser looks for an already installed Chromium-family browser.
+// Nothing is ever downloaded. FLAGS_TEST_BROWSER overrides the search.
+func findBrowser() string {
+	if path := os.Getenv("FLAGS_TEST_BROWSER"); path != "" {
+		return path
+	}
+	for _, name := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser"} {
+		if path, err := exec.LookPath(name); err == nil {
+			return path
+		}
+	}
+	home, _ := os.UserHomeDir()
+	found, _ := filepath.Glob(filepath.Join(home, ".cache/ms-playwright/chromium-*/chrome-linux*/chrome"))
+	sort.Strings(found)
+	if len(found) > 0 {
+		return found[len(found)-1]
+	}
+	return ""
+}
+
+// page is a tab driven over the DevTools protocol through a pair of pipes,
+// which needs nothing beyond the standard library.
+type page struct {
+	t       *testing.T
+	in      *os.File
+	session string
+
+	mu       sync.Mutex
+	nextID   int
+	replies  map[int]chan reply
+	requests []string // every URL the page asked for
+	problems []string // exceptions, console errors, failed requests
+}
+
+type reply struct {
+	Result json.RawMessage
+	Error  *struct{ Message string }
+}
+
+func openPage(t *testing.T, browser, url string) *page {
+	t.Helper()
+	toBrowserR, toBrowserW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromBrowserR, fromBrowserW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile, err := os.MkdirTemp("", "flags-browser-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(browser, "--headless=new", "--remote-debugging-pipe", "--no-sandbox",
+		"--no-first-run", "--disable-background-networking", "--disable-dev-shm-usage",
+		"--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist",
+		"--window-size=1200,800", "--user-data-dir="+profile)
+	cmd.ExtraFiles = []*os.File{toBrowserR, fromBrowserW} // become fds 3 and 4
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	toBrowserR.Close()
+	fromBrowserW.Close()
+	p := &page{t: t, in: toBrowserW, replies: map[int]chan reply{}}
+	t.Cleanup(func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+		toBrowserW.Close()
+		os.RemoveAll(profile)
+	})
+	go p.read(fromBrowserR)
+
+	var target struct{ TargetID string }
+	p.send("Target.createTarget", map[string]any{"url": "about:blank"}, &target)
+	var attached struct{ SessionID string }
+	p.send("Target.attachToTarget", map[string]any{"targetId": target.TargetID, "flatten": true}, &attached)
+	p.session = attached.SessionID
+	for _, domain := range []string{"Page", "Runtime", "Network", "Log"} {
+		p.send(domain+".enable", nil, nil)
+	}
+	p.send("Emulation.setDeviceMetricsOverride", map[string]any{
+		"width": 1200, "height": 800, "deviceScaleFactor": 1, "mobile": false}, nil)
+	p.send("Page.navigate", map[string]any{"url": url}, nil)
+	return p
+}
+
+func (p *page) read(from *os.File) {
+	r := bufio.NewReader(from)
+	for {
+		raw, err := r.ReadBytes(0)
+		if err != nil {
+			return
+		}
+		var m struct {
+			ID     int
+			Method string
+			Params json.RawMessage
+			reply
+		}
+		if json.Unmarshal(raw[:len(raw)-1], &m) != nil {
+			continue
+		}
+		p.mu.Lock()
+		switch m.Method {
+		case "":
+			if ch := p.replies[m.ID]; ch != nil {
+				ch <- m.reply
+				delete(p.replies, m.ID)
+			}
+		case "Network.requestWillBeSent":
+			var e struct{ Request struct{ URL string } }
+			json.Unmarshal(m.Params, &e)
+			p.requests = append(p.requests, e.Request.URL)
+		case "Network.loadingFailed", "Runtime.exceptionThrown":
+			p.problems = append(p.problems, m.Method+": "+string(m.Params))
+		case "Network.responseReceived":
+			var e struct {
+				Response struct {
+					URL    string
+					Status int
+				}
+			}
+			json.Unmarshal(m.Params, &e)
+			if e.Response.Status >= 400 {
+				p.problems = append(p.problems, fmt.Sprintf("%d for %s", e.Response.Status, e.Response.URL))
+			}
+		case "Runtime.consoleAPICalled", "Log.entryAdded":
+			var e struct {
+				Type  string
+				Entry struct{ Level string }
+			}
+			json.Unmarshal(m.Params, &e)
+			if e.Type == "error" || e.Entry.Level == "error" {
+				p.problems = append(p.problems, m.Method+": "+string(m.Params))
+			}
+		}
+		p.mu.Unlock()
+	}
+}
+
+func (p *page) send(method string, params, out any) {
+	p.t.Helper()
+	ch := make(chan reply, 1)
+	p.mu.Lock()
+	p.nextID++
+	id := p.nextID
+	p.replies[id] = ch
+	p.mu.Unlock()
+	msg := map[string]any{"id": id, "method": method}
+	if params != nil {
+		msg["params"] = params
+	}
+	if p.session != "" {
+		msg["sessionId"] = p.session
+	}
+	raw, _ := json.Marshal(msg)
+	if _, err := p.in.Write(append(raw, 0)); err != nil {
+		p.t.Fatal(err)
+	}
+	select {
+	case r := <-ch:
+		if r.Error != nil {
+			p.t.Fatalf("%s: %s", method, r.Error.Message)
+		}
+		if out != nil {
+			if err := json.Unmarshal(r.Result, out); err != nil {
+				p.t.Fatal(err)
+			}
+		}
+	case <-time.After(60 * time.Second):
+		p.t.Fatalf("%s: no reply from the browser", method)
+	}
+}
+
+// eval runs a JavaScript expression and decodes its JSON value into out.
+func (p *page) eval(js string, out any) {
+	p.t.Helper()
+	var r struct {
+		Result           struct{ Value json.RawMessage }
+		ExceptionDetails *struct {
+			Exception struct{ Description string }
+		}
+	}
+	p.send("Runtime.evaluate", map[string]any{"expression": js, "returnByValue": true, "awaitPromise": true}, &r)
+	if r.ExceptionDetails != nil {
+		p.t.Fatalf("%s: %s", js, r.ExceptionDetails.Exception.Description)
+	}
+	if out != nil {
+		if err := json.Unmarshal(r.Result.Value, out); err != nil {
+			p.t.Fatalf("%s: %v", js, err)
+		}
+	}
+}
+
+// wait polls until a JavaScript expression is true.
+func (p *page) wait(what, js string) {
+	p.t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		var ok bool
+		p.eval("!!("+js+")", &ok)
+		if ok {
+			return
+		}
+	}
+	p.screenshot("failure")
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.t.Fatalf("timed out waiting for %s; problems: %q", what, p.problems)
+}
+
+type point struct{ X, Y float64 }
+
+func (p *page) mouse(kind string, at point, buttons, clicks int) {
+	p.t.Helper()
+	button := "none"
+	if buttons != 0 || kind == "mouseReleased" {
+		button = "left"
+	}
+	p.send("Input.dispatchMouseEvent", map[string]any{
+		"type": kind, "x": at.X, "y": at.Y, "button": button, "buttons": buttons, "clickCount": clicks}, nil)
+}
+
+func (p *page) click(at point) {
+	p.t.Helper()
+	p.mouse("mouseMoved", at, 0, 0)
+	p.mouse("mousePressed", at, 1, 1)
+	p.mouse("mouseReleased", at, 0, 1)
+}
+
+func (p *page) drag(from, to point) {
+	p.t.Helper()
+	p.mouse("mouseMoved", from, 0, 0)
+	p.mouse("mousePressed", from, 1, 1)
+	const steps = 8
+	for i := 1.0; i <= steps; i++ {
+		p.mouse("mouseMoved", point{from.X + (to.X-from.X)*i/steps, from.Y + (to.Y-from.Y)*i/steps}, 1, 0)
+	}
+	p.mouse("mouseReleased", to, 0, 1)
+}
+
+func (p *page) clickOn(selector string) {
+	p.t.Helper()
+	p.wait(selector, fmt.Sprintf("document.querySelector(%q)?.checkVisibility()", selector))
+	var at point
+	p.eval(fmt.Sprintf(`(() => { const b = document.querySelector(%q).getBoundingClientRect();
+		return { X: b.x + b.width / 2, Y: b.y + b.height / 2 } })()`, selector), &at)
+	p.click(at)
+}
+
+func (p *page) key(key string, code int, modifiers int) {
+	p.t.Helper()
+	for _, kind := range []string{"rawKeyDown", "keyUp"} {
+		p.send("Input.dispatchKeyEvent", map[string]any{
+			"type": kind, "key": key, "windowsVirtualKeyCode": code, "modifiers": modifiers}, nil)
+	}
+}
+
+func (p *page) enter() {
+	p.t.Helper()
+	p.send("Input.dispatchKeyEvent", map[string]any{"type": "keyDown", "key": "Enter", "text": "\r", "windowsVirtualKeyCode": 13}, nil)
+	p.send("Input.dispatchKeyEvent", map[string]any{"type": "keyUp", "key": "Enter", "windowsVirtualKeyCode": 13}, nil)
+}
+
+func (p *page) typeText(text string) {
+	p.t.Helper()
+	p.send("Input.insertText", map[string]any{"text": text}, nil)
+}
+
+// screenshot saves an image if FLAGS_TEST_SCREENSHOTS names a folder.
+func (p *page) screenshot(name string) {
+	dir := os.Getenv("FLAGS_TEST_SCREENSHOTS")
+	if dir == "" {
+		return
+	}
+	time.Sleep(1200 * time.Millisecond) // let the last frames finish
+	var shot struct{ Data string }
+	p.send("Page.captureScreenshot", nil, &shot)
+	raw, _ := base64.StdEncoding.DecodeString(shot.Data)
+	if err := os.WriteFile(filepath.Join(dir, name+".png"), raw, 0o644); err != nil {
+		p.t.Error(err)
+	}
+}
+
+// flagAt gives the window position of a flag's foot once the camera is still.
+func (p *page) flagAt(id string) point {
+	p.t.Helper()
+	js := fmt.Sprintf(`(() => { const s = flagsMap.screenPosition(%q), b = document.querySelector("#map").getBoundingClientRect();
+		return s ? { X: s.x + b.x, Y: s.y + b.y } : { X: -1, Y: -1 } })()`, id)
+	var last point
+	for still := 0; still < 4; time.Sleep(100 * time.Millisecond) {
+		var now point
+		p.eval(js, &now)
+		if now == last && now.X >= 0 {
+			still++
+		} else {
+			still = 0
+		}
+		last = now
+	}
+	return last
+}
+
+func near(a, b, tolerance float64) bool { return math.Abs(a-b) <= tolerance }
+
+func TestBrowser(t *testing.T) {
+	browser := findBrowser()
+	if browser == "" {
+		t.Skip("no Chromium-family browser is installed")
+	}
+	t.Logf("using %s", browser)
+	dir := t.TempDir()
+	s := start(t, dir, "--no-open", "--port", freePort(t), "--data", filepath.Join(dir, "flags.json"))
+	read := func() (st state) {
+		s.call(t, "GET", "/api/state", nil, &st, 200)
+		return st
+	}
+	p := openPage(t, browser, s.url)
+	const row = `document.querySelector(".row.flag")`
+	const selected = `document.querySelector(".row.selected .name")?.textContent`
+
+	// Empty start: a hint, the globe and the coastline.
+	p.wait("the empty state", `document.querySelector("#empty")?.checkVisibility()`)
+	p.wait("the coastline", `window.flagsMap?.coastLines.length > 100`)
+	p.wait("the globe surface", `flagsMap.scene.globe.tilesLoaded`)
+	p.screenshot("1-empty")
+
+	// Escape cancels placing.
+	p.clickOn("#empty-add")
+	p.wait("the placing hint", `document.querySelector("#placing").checkVisibility()`)
+	p.key("Escape", 27, 0)
+	p.wait("placing to stop", `!document.querySelector("#placing").checkVisibility()`)
+
+	// Place a flag off centre and name it right away.
+	spot := point{700, 350}
+	p.clickOn("#empty-add")
+	p.click(spot)
+	p.wait("the name box", `document.activeElement.matches("input.rename")`)
+	p.typeText("Base camp")
+	p.enter()
+	p.wait("the new name", row+`?.textContent === "Base camp"`)
+	st := read()
+	if len(st.Sets) != 1 || len(st.Flags) != 1 || st.Flags[0].Name != "Base camp" {
+		t.Fatalf("after placing: %+v", st)
+	}
+	flag := st.Flags[0]
+	if at := p.flagAt(flag.ID); !near(at.X, spot.X, 1.5) || !near(at.Y, spot.Y, 1.5) {
+		t.Errorf("clicked at %v but the flag is at %v", spot, at)
+	}
+	p.screenshot("2-placed")
+
+	// Clicking elsewhere deselects; clicking the flag selects it in the tree.
+	p.click(point{800, 600})
+	p.wait("nothing selected", `!document.querySelector(".row.selected")`)
+	p.click(point{spot.X + 9, spot.Y - 21}) // on the cloth, not the foot
+	p.wait("the flag to be selected", selected+` === "Base camp"`)
+
+	// Drag it.
+	p.drag(point{spot.X + 9, spot.Y - 21}, point{spot.X + 109, spot.Y + 39})
+	p.wait("the move to be saved", `document.querySelector("#toast-text").textContent.startsWith("Moved")`)
+	if at := p.flagAt(flag.ID); !near(at.X, spot.X+100, 1.5) || !near(at.Y, spot.Y+60, 1.5) {
+		t.Errorf("dragged by (100, 60) but the flag is at %v", at)
+	}
+	if moved := read().Flags[0]; moved.Lat >= flag.Lat || moved.Lon <= flag.Lon {
+		t.Errorf("dragged down and right, but %+v became %+v", flag, moved)
+	}
+
+	// Type exact coordinates; the map flies there.
+	p.clickOn("#lat")
+	p.eval(`document.querySelector("#lat").select()`, nil)
+	p.typeText("48.8584, 2.2945")
+	p.enter()
+	p.wait("the coordinates to be saved", `document.querySelector("#lon").value === "2.2945"`)
+	time.Sleep(300 * time.Millisecond)
+	if f := read().Flags[0]; f.Lat != 48.8584 || f.Lon != 2.2945 {
+		t.Errorf("typed coordinates gave %+v", f)
+	}
+	if at := p.flagAt(flag.ID); !near(at.X, 750, 3) || !near(at.Y, 400, 3) {
+		t.Errorf("the flag should be centred at (750, 400), is at %v", at)
+	}
+	p.screenshot("3-flown")
+
+	// Quick presses of the zoom button add up, and the flag stays centred.
+	var height, closer float64
+	const heightJS = `flagsMap.camera.positionCartographic.height`
+	p.eval(heightJS, &height)
+	for i := 0; i < 3; i++ {
+		p.clickOn("#zoom-in")
+	}
+	p.wait("the zoom to finish", fmt.Sprintf("%s < %f", heightJS, height/7.9))
+	p.flagAt(flag.ID)
+	if p.eval(heightJS, &closer); !near(closer, height/8, height/800) {
+		t.Errorf("three zoom steps went from %.0f to %.0f metres", height, closer)
+	}
+
+	// F2 renames, Delete removes, Ctrl+Z restores.
+	p.clickOn(".row.flag .name")
+	p.key("F2", 113, 0)
+	p.wait("the name box", `document.activeElement.matches("input.rename")`)
+	p.typeText("Tower")
+	p.enter()
+	p.wait("the new name", selected+` === "Tower"`)
+	p.key("Delete", 46, 0)
+	p.wait("the flag to go", "!"+row)
+	if n := len(read().Flags); n != 0 {
+		t.Errorf("%d flags after Delete", n)
+	}
+	p.key("z", 90, 2)
+	p.wait("the flag to return", row+`?.textContent === "Tower"`)
+
+	// The flat map keeps north up and still picks and drags.
+	p.clickOn("#view-2d")
+	p.wait("the flat map", `flagsMap.mode === "2d"`)
+	at := p.flagAt(flag.ID)
+	p.screenshot("4-flat")
+	before := read().Flags[0]
+	p.drag(point{at.X + 9, at.Y - 21}, point{at.X + 89, at.Y - 21})
+	p.wait("the 2D move to be saved", fmt.Sprintf(`document.querySelector("#lon").value !== "%v"`, before.Lon))
+	time.Sleep(300 * time.Millisecond)
+	if after := read().Flags[0]; after.Lon <= before.Lon || !near(after.Lat, before.Lat, 0.01) {
+		t.Errorf("dragged right on the flat map, but %+v became %+v", before, after)
+	}
+
+	// Hiding the set removes its flags from the map only.
+	p.clickOn(".row.set .eye")
+	p.wait("the flag to be hidden", `flagsMap.flags.size === 0`)
+	p.clickOn(".row.set .eye")
+	p.wait("the flag to be shown", `flagsMap.flags.size === 1`)
+	p.clickOn("#zoom-all")
+	p.screenshot("5-flat-all")
+	p.clickOn("#view-3d")
+	p.wait("the globe", `flagsMap.mode === "3d"`)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.problems) > 0 {
+		t.Errorf("problems in the browser:\n%s", strings.Join(p.problems, "\n"))
+	}
+	for _, url := range p.requests {
+		if !strings.HasPrefix(url, s.url+"/") && !strings.HasPrefix(url, "blob:"+s.url) && !strings.HasPrefix(url, "data:") {
+			t.Errorf("request to another host: %s", url)
+		}
+	}
+	if len(p.requests) < 10 {
+		t.Errorf("only %d requests seen, so the check above proves little", len(p.requests))
+	}
+}
