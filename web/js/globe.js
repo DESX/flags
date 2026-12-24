@@ -2,7 +2,7 @@
 // flag ids only.
 
 import { addBaseLayers } from "./basemap.js";
-import { densify, globalGrid, gridStep, linesFromGeoJSON, localGrid, roundDegrees } from "./geo.js";
+import { densify, globalGrid, gridStep, linesFromGeoJSON, localGrid, roundDegrees, twinShift } from "./geo.js";
 
 const Cesium = window.Cesium;
 
@@ -11,6 +11,8 @@ const FULL_VIEW = 14_500_000; // metres; the whole globe
 const FLAT_WORLD_WIDTH = 40_100_000;
 const CLOSE_VIEW = 3_000_000; // flying to a flag comes at least this close
 const DRAG_START_PIXELS = 4;
+const METRES_PER_DEGREE = (Math.PI / 180) * 6_378_137; // on the flat map
+const LINE = 179.9999999; // the date line, but clearly on one side of it
 const COASTING = 0.9; // how long the map coasts after a quick drag; Cesium's default
 
 export class GlobeMap {
@@ -21,7 +23,7 @@ export class GlobeMap {
   constructor(container, callbacks) {
     this.callbacks = callbacks;
     this.placing = false;
-    this.flags = new Map(); // id -> { flag, billboard, label }
+    this.flags = new Map(); // id -> { flag, lat, lon, billboard, label, twin }
     this.selectedId = "";
     this.drag = null;
     this.holding = false; // the button that gripped a flag is still down
@@ -70,6 +72,7 @@ export class GlobeMap {
     this.camera.percentageChanged = 0.1;
     this.camera.changed.addEventListener(() => this.#updateFineGrid());
     this.camera.moveEnd.addEventListener(() => this.#updateFineGrid());
+    scene.preRender.addEventListener(() => this.#updateTwins());
     this.#listen();
     this.camera.setView({ destination: Cesium.Cartesian3.fromDegrees(10, 25, FULL_VIEW) });
     this.#wake();
@@ -90,33 +93,14 @@ export class GlobeMap {
     const keep = new Set(flags.map((f) => f.id));
     for (const [id, entry] of this.flags) {
       if (keep.has(id)) continue;
-      this.billboards.remove(entry.billboard);
-      this.labels.remove(entry.label);
+      this.#removeMarker(entry);
+      if (entry.twin) this.#removeMarker(entry.twin);
       this.flags.delete(id);
     }
     for (const flag of flags) {
       let entry = this.flags.get(flag.id);
       if (!entry) {
-        entry = {
-          billboard: this.billboards.add({
-            id: flag.id,
-            horizontalOrigin: Cesium.HorizontalOrigin.LEFT,
-            verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
-            pixelOffset: new Cesium.Cartesian2(-ICON.poleX, ICON.height - ICON.baseY),
-            scale: 1 / ICON.pixelRatio,
-          }),
-          label: this.labels.add({
-            id: flag.id,
-            font: "600 26px system-ui, 'Segoe UI', sans-serif",
-            scale: 0.5,
-            style: Cesium.LabelStyle.FILL_AND_OUTLINE,
-            outlineColor: Cesium.Color.fromCssColorString(COLORS.space),
-            outlineWidth: 6,
-            horizontalOrigin: Cesium.HorizontalOrigin.LEFT,
-            verticalOrigin: Cesium.VerticalOrigin.CENTER,
-            pixelOffset: new Cesium.Cartesian2(ICON.width - ICON.poleX + 3, ICON.labelY - ICON.baseY),
-          }),
-        };
+        entry = this.#addMarker(flag.id);
         this.flags.set(flag.id, entry);
       }
       entry.flag = flag;
@@ -126,6 +110,34 @@ export class GlobeMap {
     this.#wake();
   }
 
+  #addMarker(id) {
+    return {
+      billboard: this.billboards.add({
+        id,
+        horizontalOrigin: Cesium.HorizontalOrigin.LEFT,
+        verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
+        pixelOffset: new Cesium.Cartesian2(ICON_LEFT, ICON.height - ICON.baseY),
+        scale: 1 / ICON.pixelRatio,
+      }),
+      label: this.labels.add({
+        id,
+        font: "600 26px system-ui, 'Segoe UI', sans-serif",
+        scale: 0.5,
+        style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+        outlineColor: Cesium.Color.fromCssColorString(COLORS.space),
+        outlineWidth: 6,
+        horizontalOrigin: Cesium.HorizontalOrigin.LEFT,
+        verticalOrigin: Cesium.VerticalOrigin.CENTER,
+        pixelOffset: new Cesium.Cartesian2(LABEL_LEFT, ICON.labelY - ICON.baseY),
+      }),
+    };
+  }
+
+  #removeMarker({ billboard, label }) {
+    this.billboards.remove(billboard);
+    this.labels.remove(label);
+  }
+
   select(id) {
     const previous = this.flags.get(this.selectedId);
     this.selectedId = id;
@@ -133,7 +145,12 @@ export class GlobeMap {
     this.#wake();
   }
 
-  #styleFlag({ flag, billboard, label }) {
+  #styleFlag(entry) {
+    this.#styleMarker(entry, entry.flag);
+    if (entry.twin) this.#styleMarker(entry.twin, entry.flag);
+  }
+
+  #styleMarker({ billboard, label }, flag) {
     const selected = flag.id === this.selectedId;
     const key = `flag-${flag.color}-${selected}`;
     if (billboard.image !== key) billboard.setImage(key, drawIcon(flag.color, selected));
@@ -141,8 +158,37 @@ export class GlobeMap {
     label.fillColor = Cesium.Color.fromCssColorString(selected ? "#ffffff" : "#c9d6e6");
   }
 
-  #positionFlag({ billboard, label }, { lat, lon }) {
-    billboard.position = label.position = Cesium.Cartesian3.fromDegrees(lon, lat);
+  #positionFlag(entry, { lat, lon }) {
+    entry.lat = lat;
+    entry.lon = lon;
+    entry.billboard.position = entry.label.position = Cesium.Cartesian3.fromDegrees(lon, lat);
+  }
+
+  /**
+   * On the flat map Cesium draws the two sides of the date line separately, each
+   * cut off at the line. So a flag that reaches over it gets a twin, which hangs
+   * from the line on the other side and shows the rest.
+   */
+  #updateTwins() {
+    const flat = this.mode === "2d";
+    const { left, right } = this.camera.frustum;
+    const pixelsPerDegree = flat ? (this.widget.canvas.clientWidth / (right - left)) * METRES_PER_DEGREE : 0;
+    for (const [id, entry] of this.flags) {
+      const shift = flat ? twinShift(entry.lon, entry.flag.name, pixelsPerDegree) : 0;
+      if (!shift) {
+        if (entry.twin) this.#removeMarker(entry.twin);
+        entry.twin = null;
+        continue;
+      }
+      if (!entry.twin) {
+        entry.twin = this.#addMarker(id);
+        this.#styleMarker(entry.twin, entry.flag);
+      }
+      const { billboard, label } = entry.twin;
+      billboard.position = label.position = Cesium.Cartesian3.fromDegrees(shift < 0 ? -LINE : LINE, entry.lat);
+      billboard.pixelOffset = new Cesium.Cartesian2(ICON_LEFT + shift, billboard.pixelOffset.y);
+      label.pixelOffset = new Cesium.Cartesian2(LABEL_LEFT + shift, label.pixelOffset.y);
+    }
   }
 
   // ---- camera ----
@@ -202,7 +248,8 @@ export class GlobeMap {
     // In 2D Cesium uses the height as the width of the view.
     const { clientWidth: w, clientHeight: h } = this.widget.canvas;
     const height = this.mode === "2d" ? size * Math.max(1, w / h) : size;
-    return Cesium.Cartesian3.fromDegrees(lon, lat, height);
+    // Centred exactly on the date line, the flat map misplaces what is near it.
+    return Cesium.Cartesian3.fromDegrees(Cesium.Math.clamp(lon, -LINE, LINE), lat, height);
   }
 
   /** The view size at which the whole flat map fits. */
@@ -445,6 +492,8 @@ export class GlobeMap {
 
 // In CSS pixels: the pole's foot is at (poleX, baseY).
 const ICON = { width: 25, height: 34, poleX: 5, baseY: 30, labelY: 10, pixelRatio: 3 };
+const ICON_LEFT = -ICON.poleX;
+const LABEL_LEFT = ICON.width - ICON.poleX + 3;
 const icons = new Map();
 
 function drawIcon(color, selected) {
