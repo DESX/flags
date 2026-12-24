@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -165,5 +166,42 @@ func TestAPIExportImport(t *testing.T) {
 	c.do("POST", "/api/import?mode=replace", string(raw), 200)
 	if got := c.counts(); got != "0 2 2" {
 		t.Errorf("after undoing the import: %s", got)
+	}
+}
+
+// Files may use any ids; the API must reach every item whatever its id.
+func TestAPIReachesItemsWithOddIDs(t *testing.T) {
+	for _, odd := range []string{"/", ".", "..", "//", "/a", "a/", "a/b", "%2F", "?", "#"} {
+		for kind, link := range map[string]string{"folders": "parentId", "sets": "folderId", "flags": "setId"} {
+			t.Run(kind+" "+odd, func(t *testing.T) {
+				c := newClient(t)
+				ids := map[string]string{"folders": "p", "sets": "s", "flags": "f"}
+				ids[kind] = odd
+				c.do("POST", "/api/import?mode=replace", fmt.Sprintf(`{"version":1,
+					"folders":[{"id":%q,"name":"Parent"},{"id":"c","name":"Child","parentId":%[1]q},{"id":"o","name":"Other"}],
+					"sets":[{"id":%q,"name":"Set","folderId":%[1]q},{"id":"t","name":"Target"}],
+					"flags":[{"id":%[3]q,"name":"Flag","setId":%[2]q,"lat":1,"lon":2}]}`,
+					ids["folders"], ids["sets"], ids["flags"]), 200)
+
+				state := c.do("GET", "/api/state", "", 200)
+				item := func(kind string, i int) map[string]any { return state[kind].([]any)[i].(map[string]any) }
+				if parent := item("folders", 0)["id"]; item("folders", 1)["parentId"] != parent ||
+					item("sets", 0)["folderId"] != parent || item("flags", 0)["setId"] != item("sets", 0)["id"] {
+					t.Fatalf("the items are no longer connected: %v", state)
+				}
+
+				id := url.PathEscape(item(kind, 0)["id"].(string))
+				to := map[string]string{"folders": "o", "sets": "o", "flags": "t"}[kind]
+				got := c.do("PATCH", "/api/"+kind+"/"+id, fmt.Sprintf(`{"name":"New",%q:%q}`, link, to), 200)
+				if got["name"] != "New" || got[link] != to {
+					t.Errorf("after renaming and moving: %v", got)
+				}
+				c.do("DELETE", "/api/items/"+id, "", 200)
+				want := map[string]string{"folders": "1 1 0", "sets": "3 1 0", "flags": "3 2 0"}[kind]
+				if counts := c.counts(); counts != want {
+					t.Errorf("counts after deleting: %s, want %s", counts, want)
+				}
+			})
+		}
 	}
 }

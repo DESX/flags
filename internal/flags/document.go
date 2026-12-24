@@ -118,18 +118,19 @@ func ParseDocument(raw []byte) (Document, error) {
 		f.Flag.Lat, f.Flag.Lon = *f.Lat, *f.Lon
 		d.Flags = append(d.Flags, f.Flag)
 	}
-	d.replaceDotIDs()
+	d.replaceUnreachableIDs()
 	if err := d.normalize(); err != nil {
 		return Document{}, err
 	}
 	return d, nil
 }
 
-// replaceDotIDs gives new ids to items called "." or "..", which only
-// hand-written files have. No URL can contain them, so the API cannot reach
-// such items.
-func (d *Document) replaceDotIDs() {
-	fresh := map[string]string{".": newID(), "..": newID()}
+// replaceUnreachableIDs gives new ids to items called ".", ".." or "/", which
+// only hand-written files have. The API cannot reach such items: no URL can
+// contain the first two, and Go's router does not match a lone "/" to {id},
+// even when it is escaped.
+func (d *Document) replaceUnreachableIDs() {
+	fresh := map[string]string{".": newID(), "..": newID(), "/": newID()}
 	replace := func(ids ...*string) {
 		for _, id := range ids {
 			if to, ok := fresh[*id]; ok {
@@ -155,8 +156,8 @@ func (d *Document) normalize() error {
 		if id == "" {
 			return invalid("an item has no id")
 		}
-		if id == "." || id == ".." {
-			return invalid("the id %q cannot be used", id) // see replaceDotIDs
+		if id == "." || id == ".." || id == "/" {
+			return invalid("the id %q cannot be used", id) // see replaceUnreachableIDs
 		}
 		if ids[id] {
 			return invalid("the id %q is used twice", id)

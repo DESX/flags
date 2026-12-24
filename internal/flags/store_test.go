@@ -210,7 +210,7 @@ func TestParseDocument(t *testing.T) {
 	}
 }
 
-func TestDotIDsAreReplaced(t *testing.T) {
+func TestUnreachableIDsAreReplaced(t *testing.T) {
 	doc, err := ParseDocument([]byte(`{"version":1,
 		"folders":[{"id":".","name":"A"},{"id":"b","name":"B","parentId":"."}],
 		"sets":[{"id":"..","name":"S","folderId":"."}],
@@ -229,7 +229,9 @@ func TestDotIDsAreReplaced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantInvalid(t, s.Restore(Items{Folders: []Folder{{ID: "..", Name: "A"}}}), "cannot be used")
+	for _, id := range []string{".", "..", "/"} {
+		wantInvalid(t, s.Restore(Items{Folders: []Folder{{ID: id, Name: "A"}}}), "cannot be used")
+	}
 }
 
 func TestDamagedFile(t *testing.T) {
