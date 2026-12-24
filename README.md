@@ -50,7 +50,7 @@ xattr -d com.apple.quarantine flags-darwin-arm64   # it is not signed
 | Arrow keys | Move through the tree |
 | F2 | Rename |
 | Delete | Delete, with everything inside |
-| Ctrl+Z | Undo a delete, a move or an import |
+| Ctrl+Z | Undo a delete, a move, a rename or an import |
 | Escape | Cancel placing or dragging |
 
 ## Settings

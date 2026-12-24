@@ -69,13 +69,18 @@ async function createContainer(kind) {
   const created = await change(() => api.create(kind, { name, [key]: parent }));
   if (created) {
     select(created.id);
-    tree.startRename(created.id);
+    tree.startRename(created.id, { isNew: true });
   }
 }
 
-async function rename(id, name) {
-  const { kind } = model.find(doc, id) ?? {};
-  if (kind) await change(() => api.update(kind, id, { name }));
+async function rename(id, name, { isNew = false } = {}) {
+  const found = model.find(doc, id);
+  if (!found) return;
+  const { kind, item } = found;
+  // Naming something just added replaces a made-up name nobody wants back.
+  if ((await change(() => api.update(kind, id, { name }))) && !isNew) {
+    pushUndo(`Renamed “${item.name}”`, () => api.update(kind, id, { name: item.name }));
+  }
 }
 
 async function move(id, targetId) {
@@ -165,7 +170,7 @@ async function place(where) {
   });
   if (created) {
     select(created.id);
-    tree.startRename(created.id);
+    tree.startRename(created.id, { isNew: true });
   }
 }
 
