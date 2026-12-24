@@ -24,8 +24,8 @@ const collection = { folder: "folders", set: "sets", flag: "flags" };
 export const api = {
   state: () => call("GET", "state"),
   create: (kind, fields) => call("POST", collection[kind], fields),
-  update: (kind, id, fields) => call("PATCH", `${collection[kind]}/${id}`, fields),
-  remove: (id) => call("DELETE", `items/${id}`),
+  update: (kind, id, fields) => call("PATCH", `${collection[kind]}/${encodeURIComponent(id)}`, fields),
+  remove: (id) => call("DELETE", `items/${encodeURIComponent(id)}`),
   restore: (items) => call("POST", "restore", items),
   /** json is text or a document; mode is "merge" or "replace". */
   import: (json, mode) => call("POST", `import?mode=${mode}`, json),
