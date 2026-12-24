@@ -35,8 +35,10 @@ jobs:
         if: runner.os == 'Linux'
         run: test -z "$(gofmt -l . | tee /dev/stderr)"
       - run: go vet ./...
-      # This includes the browser test wherever the runner has Chrome.
+      # This includes the browser tests; every runner here has Chrome.
       - run: go test -count=1 -v ./...
+        env:
+          FLAGS_TEST_NEED_BROWSER: 1
       - run: node --test
 
   build:
@@ -105,7 +107,7 @@ jobs:
           - { runner: windows-latest, file: flags-windows-amd64.exe }
           - { runner: windows-11-arm, file: flags-windows-arm64.exe }
           - { runner: ubuntu-latest, file: flags-linux-amd64 }
-          - { runner: ubuntu-24.04-arm, file: flags-linux-arm64 }
+          - { runner: ubuntu-24.04-arm, file: flags-linux-arm64, no-browser: true }
           - { runner: macos-15-intel, file: flags-darwin-amd64 }
           - { runner: macos-latest, file: flags-darwin-arm64 }
     runs-on: ${{ matrix.runner }}
@@ -131,6 +133,8 @@ jobs:
           go test -count=1 -v ./e2e
         env:
           FILE: ${{ matrix.file }}
+          # GitHub's Linux ARM machines have no Chrome; all others must run the browser tests.
+          FLAGS_TEST_NEED_BROWSER: ${{ !matrix.no-browser && '1' || '' }}
 
   release:
     if: github.ref_type == 'tag'

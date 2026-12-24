@@ -45,6 +45,21 @@ func findBrowser() string {
 	return ""
 }
 
+// needBrowser is findBrowser for tests that cannot do without one. They are
+// skipped if there is none, unless FLAGS_TEST_NEED_BROWSER is set, as CI does
+// where a browser is expected, so that they cannot drop out unnoticed.
+func needBrowser(t *testing.T) string {
+	t.Helper()
+	browser := findBrowser()
+	if browser == "" {
+		if os.Getenv("FLAGS_TEST_NEED_BROWSER") != "" {
+			t.Fatal("no Chromium-family browser is installed, but FLAGS_TEST_NEED_BROWSER is set")
+		}
+		t.Skip("no Chromium-family browser is installed")
+	}
+	return browser
+}
+
 // page is a tab driven over the DevTools protocol through a pair of pipes,
 // which needs nothing beyond the standard library.
 type page struct {
@@ -357,10 +372,7 @@ func eventually(ok func() bool) bool {
 func near(a, b, tolerance float64) bool { return math.Abs(a-b) <= tolerance }
 
 func TestBrowser(t *testing.T) {
-	browser := findBrowser()
-	if browser == "" {
-		t.Skip("no Chromium-family browser is installed")
-	}
+	browser := needBrowser(t)
 	t.Logf("using %s", browser)
 	dir := t.TempDir()
 	s := start(t, dir, "--no-open", "--port", freePort(t), "--data", filepath.Join(dir, "flags.json"))

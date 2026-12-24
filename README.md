@@ -99,11 +99,14 @@ node --test
 
 `go test` also starts the built program and, if Chrome or Chromium is already
 installed, clicks through the real page. To run the same tests on a finished
-binary, as CI does with every release file on a machine of its own kind:
+binary, giving the version it was built with:
 
 ```sh
 FLAGS_TEST_BINARY=$PWD/dist/flags-linux-amd64 FLAGS_TEST_VERSION=v0.1.0 go test -count=1 ./e2e
 ```
+
+CI does this with every release file on a machine of its own kind. The Linux ARM
+machine has no browser, so there only the page itself goes untested.
 
 Where things are:
 

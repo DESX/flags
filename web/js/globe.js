@@ -24,6 +24,7 @@ export class GlobeMap {
     this.flags = new Map(); // id -> { flag, billboard, label }
     this.selectedId = "";
     this.drag = null;
+    this.holding = false; // the button that gripped a flag is still down
 
     Cesium.CreditDisplay.cesiumCredit = new Cesium.Credit("CesiumJS");
     this.widget = new Cesium.CesiumWidget(container, {
@@ -172,8 +173,7 @@ export class GlobeMap {
     const from = this.zoomGoal ?? { ...this.#center(), size: this.#viewSize() };
     const largest = this.mode === "2d" ? this.#flatWorldSize() : FULL_VIEW * 2;
     const goal = { ...from, size: Cesium.Math.clamp(from.size * factor, 500, largest) };
-    this.#fly(goal.lon, goal.lat, goal.size, 0.35);
-    this.zoomGoal = goal;
+    if (this.#fly(goal.lon, goal.lat, goal.size, 0.35)) this.zoomGoal = goal;
   }
 
   /**
@@ -186,13 +186,16 @@ export class GlobeMap {
     if (start) start.x = -1;
   }
 
+  /** Returns whether it set off: the map stays put while a flag is held. */
   #fly(lon, lat, size, duration) {
+    if (this.holding) return false;
     this.#forgetZoomAnchor();
     this.camera.cancelFlight();
     this.zoomGoal = null;
     const done = () => (this.zoomGoal = null);
     this.camera.flyTo({ destination: this.#destination(lon, lat, size), duration, complete: done, cancel: done });
     this.#wake(duration * 1000 + 500);
+    return true;
   }
 
   #destination(lon, lat, size) {
@@ -237,12 +240,14 @@ export class GlobeMap {
     this.#setCursor(on ? "crosshair" : "");
   }
 
-  /** Puts a flag being dragged back. Returns whether there was one. */
+  /**
+   * Puts a flag being dragged back. Returns whether there was one. The map stays
+   * put until the button is released too, or it would follow the mouse instead.
+   */
   cancelDrag() {
     const drag = this.drag;
     if (!drag) return false;
     this.drag = null;
-    this.#releaseMap();
     const entry = this.flags.get(drag.id);
     if (entry) this.#positionFlag(entry, entry.flag);
     this.#setCursor("");
@@ -258,14 +263,24 @@ export class GlobeMap {
   #releaseMap() {
     const stop = this.scene.postRender.addEventListener(() => {
       stop();
-      if (!this.drag) this.scene.screenSpaceCameraController.enableInputs = true;
+      if (!this.holding) this.scene.screenSpaceCameraController.enableInputs = true;
     });
     this.#wake();
   }
 
   #listen() {
     const events = new Cesium.ScreenSpaceEventHandler(this.widget.canvas);
-    const on = (type, handler) => events.setInputAction(handler, Cesium.ScreenSpaceEventType[type]);
+    const on = (type, handler, modifier) =>
+      events.setInputAction(handler, Cesium.ScreenSpaceEventType[type], modifier);
+    // Cesium reports events with Ctrl, Shift or Alt down to separate handlers.
+    const { CTRL, SHIFT, ALT } = Cesium.KeyboardEventModifier;
+    const onWithAnyKey = (type, handler) => {
+      for (const modifier of [undefined, CTRL, SHIFT, ALT]) on(type, handler, modifier);
+    };
+    // Cesium lets the map coast after a quick drag, even one that moved a flag
+    // while its inputs were off. At 1 it does not coast at all.
+    const controller = this.scene.screenSpaceCameraController;
+    const coast = (amount) => (controller.inertiaSpin = controller.inertiaTranslate = amount);
 
     on("LEFT_CLICK", ({ position }) => {
       if (!this.placing) return this.callbacks.onSelect(this.#flagAt(position));
@@ -275,11 +290,9 @@ export class GlobeMap {
 
     on("LEFT_DOWN", ({ position }) => {
       const id = this.placing ? "" : this.#flagAt(position);
-      // Cesium lets the map coast after a quick drag, even one that moved a flag
-      // while its inputs were off. At 1 it does not coast at all.
-      const controller = this.scene.screenSpaceCameraController;
-      controller.inertiaSpin = controller.inertiaTranslate = id ? 1 : COASTING;
+      coast(id ? 1 : COASTING);
       if (!id) return;
+      this.camera.cancelFlight(); // a flight turns the inputs back on when it ends
       // Remember where the flag was gripped, so it does not jump on moving.
       const base = this.screenPosition(id);
       this.drag = {
@@ -289,10 +302,14 @@ export class GlobeMap {
         moved: false,
         where: null,
       };
+      this.holding = true;
       controller.enableInputs = false;
     });
+    // Other ways of dragging the map, which never grip a flag.
+    for (const modifier of [CTRL, SHIFT, ALT]) on("LEFT_DOWN", () => coast(COASTING), modifier);
+    onWithAnyKey("MIDDLE_DOWN", () => coast(COASTING));
 
-    on("MOUSE_MOVE", ({ endPosition }) => {
+    onWithAnyKey("MOUSE_MOVE", ({ endPosition }) => {
       const drag = this.drag;
       if (!drag) return this.#hover(endPosition);
       if (!drag.moved && Cesium.Cartesian2.distance(drag.start, endPosition) < DRAG_START_PIXELS) return;
@@ -309,11 +326,13 @@ export class GlobeMap {
       this.#wake();
     });
 
-    on("LEFT_UP", () => {
-      const drag = this.drag;
-      if (!drag) return;
-      this.drag = null;
+    onWithAnyKey("LEFT_UP", () => {
+      if (!this.holding) return;
+      this.holding = false;
       this.#releaseMap();
+      const drag = this.drag;
+      if (!drag) return; // cancelled with Escape
+      this.drag = null;
       this.#setCursor("");
       if (drag.where) this.callbacks.onMove(drag.id, drag.where);
     });
