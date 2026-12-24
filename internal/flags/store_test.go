@@ -194,6 +194,8 @@ func TestParseDocument(t *testing.T) {
 		"no coordinates": {`{"version":1,"sets":[{"id":"s","name":"S"}],"flags":[{"id":"f","name":"F","setId":"s","lat":1}]}`, "no coordinates"},
 		"duplicate id":   {`{"version":1,"folders":[{"id":"x","name":"A"},{"id":"x","name":"B"}]}`, "used twice"},
 		"missing id":     {`{"version":1,"folders":[{"name":"A"}]}`, "no id"},
+		"dot id":         {`{"version":1,"folders":[{"id":".","name":"A"}]}`, "cannot be used"},
+		"two dots id":    {`{"version":1,"folders":[{"id":"..","name":"A"}]}`, "cannot be used"},
 		"cycle":          {`{"version":1,"folders":[{"id":"a","name":"A","parentId":"b"},{"id":"b","name":"B","parentId":"a"}]}`, "inside itself"},
 		"bad colour":     {`{"version":1,"sets":[{"id":"s","name":"S","color":"red;x"}]}`, "not a colour"},
 	} {

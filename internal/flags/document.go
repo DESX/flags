@@ -131,6 +131,9 @@ func (d *Document) normalize() error {
 		if id == "" {
 			return invalid("an item has no id")
 		}
+		if id == "." || id == ".." {
+			return invalid("the id %q cannot be used", id) // no URL can contain it
+		}
 		if ids[id] {
 			return invalid("the id %q is used twice", id)
 		}
