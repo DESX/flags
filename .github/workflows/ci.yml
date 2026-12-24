@@ -35,8 +35,10 @@ jobs:
         if: runner.os == 'Linux'
         run: test -z "$(gofmt -l . | tee /dev/stderr)"
       - run: go vet ./...
-      # On Linux this includes the browser test, using the runner's own Chrome.
+      # This includes the browser tests; every runner here has Chrome.
       - run: go test -count=1 -v ./...
+        env:
+          FLAGS_TEST_NEED_BROWSER: 1
       - run: node --test
 
   build:
@@ -93,28 +95,50 @@ jobs:
           docker logs flags
           exit 1
 
-  # The cross-compiled binary people download has to start on a real Mac.
-  macos-binary:
+  # The cross-compiled binaries people download have to work on real machines of
+  # each kind: the end-to-end tests run against the very files a release ships.
+  release-binaries:
+    name: ${{ matrix.file }}
     needs: build
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-latest, file: flags-windows-amd64.exe }
+          - { runner: windows-11-arm, file: flags-windows-arm64.exe }
+          - { runner: ubuntu-latest, file: flags-linux-amd64 }
+          - { runner: ubuntu-24.04-arm, file: flags-linux-arm64, no-browser: true }
+          - { runner: macos-15-intel, file: flags-darwin-amd64 }
+          - { runner: macos-latest, file: flags-darwin-arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
       - uses: actions/download-artifact@v8
         with:
-          name: flags-darwin-arm64
+          name: ${{ matrix.file }}
           path: dist
-      - name: Serve
+      - name: Test the binary
+        shell: bash
         run: |
-          chmod +x dist/flags-darwin-arm64
-          dist/flags-darwin-arm64 --no-open &
-          for i in $(seq 20); do
-            if curl -fsS http://localhost:8080/ | grep '<title>flags</title>'; then exit 0; fi
-            sleep 0.5
-          done
-          exit 1
+          chmod +x "dist/$FILE"
+          export FLAGS_TEST_BINARY="$PWD/dist/$FILE"
+          FLAGS_TEST_VERSION=$("$FLAGS_TEST_BINARY" --version | tr -d '\r' | cut -d' ' -f2)
+          export FLAGS_TEST_VERSION
+          echo "testing version $FLAGS_TEST_VERSION on $(uname -sm)"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then test "$FLAGS_TEST_VERSION" = "$GITHUB_REF_NAME"; fi
+          go test -count=1 -v ./e2e
+        env:
+          FILE: ${{ matrix.file }}
+          # GitHub's Linux ARM machines have no Chrome; all others must run the browser tests.
+          FLAGS_TEST_NEED_BROWSER: ${{ !matrix.no-browser && '1' || '' }}
 
   release:
     if: github.ref_type == 'tag'
-    needs: [test, build, linux-distributions, macos-binary]
+    needs: [test, build, linux-distributions, release-binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write

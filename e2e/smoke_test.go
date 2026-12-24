@@ -20,9 +20,23 @@ import (
 	"time"
 )
 
-var binary string
+// binary is the program under test and version what it should report. Set
+// FLAGS_TEST_BINARY to test a finished release binary instead of building one,
+// and FLAGS_TEST_VERSION to the version it was built with.
+var (
+	binary  = os.Getenv("FLAGS_TEST_BINARY")
+	version = "v0.0.0-test"
+)
 
 func TestMain(m *testing.M) {
+	if binary != "" {
+		path, err := filepath.Abs(binary) // tests start it from other folders
+		if err != nil {
+			panic(err)
+		}
+		binary, version = path, os.Getenv("FLAGS_TEST_VERSION")
+		os.Exit(m.Run())
+	}
 	os.Exit(func() int {
 		dir, err := os.MkdirTemp("", "flags-e2e-")
 		if err != nil {
@@ -33,7 +47,7 @@ func TestMain(m *testing.M) {
 		if runtime.GOOS == "windows" {
 			binary += ".exe"
 		}
-		build := exec.Command("go", "build", "-ldflags", "-X main.version=v0.0.0-test", "-o", binary, "..")
+		build := exec.Command("go", "build", "-ldflags", "-X main.version="+version, "-o", binary, "..")
 		build.Env = append(os.Environ(), "CGO_ENABLED=0")
 		if out, err := build.CombinedOutput(); err != nil {
 			fmt.Printf("build failed: %v\n%s", err, out)
@@ -44,9 +58,10 @@ func TestMain(m *testing.M) {
 }
 
 type server struct {
-	url    string
-	output []string // startup lines up to and including "Open ..."
-	stop   func()
+	url     string
+	output  []string // startup lines up to and including "Open ..."
+	process *os.Process
+	stop    func()
 }
 
 // Go caches test results by the files a test looks at while it runs. The build
@@ -77,7 +92,7 @@ func start(t *testing.T, dir string, args ...string) *server {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	s := &server{}
+	s := &server{process: cmd.Process}
 	stopped := false
 	s.stop = func() {
 		if stopped {
@@ -186,7 +201,7 @@ func TestSmoke(t *testing.T) {
 	s := start(t, dir, "--no-open", "--port", port, "--data", data)
 
 	for _, want := range []string{
-		"Version:  flags v0.0.0-test",
+		"Version:  flags " + version,
 		"Config:   none found, using defaults (looked for " + filepath.Join(dir, "flags.conf") + ")",
 		"Data:     " + data,
 		"Open http://localhost:" + port,

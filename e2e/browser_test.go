@@ -1,5 +1,3 @@
-//go:build !windows
-
 package e2e
 
 import (
@@ -29,6 +27,15 @@ func findBrowser() string {
 			return path
 		}
 	}
+	for _, path := range []string{
+		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+		filepath.Join(os.Getenv("ProgramFiles"), `Google\Chrome\Application\chrome.exe`),
+		filepath.Join(os.Getenv("ProgramFiles(x86)"), `Google\Chrome\Application\chrome.exe`),
+	} {
+		if _, err := os.Stat(path); err == nil {
+			return path
+		}
+	}
 	home, _ := os.UserHomeDir()
 	found, _ := filepath.Glob(filepath.Join(home, ".cache/ms-playwright/chromium-*/chrome-linux*/chrome"))
 	sort.Strings(found)
@@ -36,6 +43,21 @@ func findBrowser() string {
 		return found[len(found)-1]
 	}
 	return ""
+}
+
+// needBrowser is findBrowser for tests that cannot do without one. They are
+// skipped if there is none, unless FLAGS_TEST_NEED_BROWSER is set, as CI does
+// where a browser is expected, so that they cannot drop out unnoticed.
+func needBrowser(t *testing.T) string {
+	t.Helper()
+	browser := findBrowser()
+	if browser == "" {
+		if os.Getenv("FLAGS_TEST_NEED_BROWSER") != "" {
+			t.Fatal("no Chromium-family browser is installed, but FLAGS_TEST_NEED_BROWSER is set")
+		}
+		t.Skip("no Chromium-family browser is installed")
+	}
+	return browser
 }
 
 // page is a tab driven over the DevTools protocol through a pair of pipes,
@@ -75,7 +97,7 @@ func openPage(t *testing.T, browser, url string) *page {
 		"--no-first-run", "--disable-background-networking", "--disable-dev-shm-usage",
 		"--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist",
 		"--window-size=1200,800", "--user-data-dir="+profile)
-	cmd.ExtraFiles = []*os.File{toBrowserR, fromBrowserW} // become fds 3 and 4
+	passPipes(cmd, toBrowserR, fromBrowserW)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -302,31 +324,55 @@ func (p *page) screenshot(name string) {
 }
 
 // flagAt gives the window position of a flag's foot once the camera is still.
+// Stillness is counted in drawn frames, not time: a slow computer may take
+// longer to draw one frame than a fast one takes for a whole camera flight.
 func (p *page) flagAt(id string) point {
 	p.t.Helper()
-	js := fmt.Sprintf(`(() => { const s = flagsMap.screenPosition(%q), b = document.querySelector("#map").getBoundingClientRect();
-		return s ? { X: s.x + b.x, Y: s.y + b.y } : { X: -1, Y: -1 } })()`, id)
-	var last point
-	for still := 0; still < 4; time.Sleep(100 * time.Millisecond) {
-		var now point
-		p.eval(js, &now)
-		if now == last && now.X >= 0 {
-			still++
-		} else {
-			still = 0
+	js := fmt.Sprintf(`new Promise((resolve) => {
+		const giveUp = performance.now() + 25000;
+		let last = "", still = 0;
+		const stop = flagsMap.scene.postRender.addEventListener(() => {
+			const s = flagsMap.screenPosition(%q), b = document.querySelector("#map").getBoundingClientRect();
+			const now = s ? { X: s.x + b.x, Y: s.y + b.y } : { X: -1, Y: -1 };
+			const { x, y, z } = flagsMap.camera.positionWC, key = JSON.stringify([now, x, y, z]);
+			still = s && key === last ? still + 1 : 0;
+			last = key;
+			if (still >= 5 || performance.now() > giveUp) { stop(); resolve(now); }
+			else setTimeout(() => flagsMap.scene.requestRender(), 30);
+		});
+		flagsMap.scene.requestRender();
+	})`, id)
+	var at point
+	p.eval(js, &at)
+	return at
+}
+
+// flagReaches waits for a flag to come to rest at a window position.
+func (p *page) flagReaches(id string, want point, tolerance float64) {
+	p.t.Helper()
+	var at point
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if at = p.flagAt(id); near(at.X, want.X, tolerance) && near(at.Y, want.Y, tolerance) {
+			return
 		}
-		last = now
 	}
-	return last
+	p.t.Errorf("the flag should be at %v, is at %v", want, at)
+}
+
+// eventually polls until a condition outside the page holds.
+func eventually(ok func() bool) bool {
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if ok() {
+			return true
+		}
+	}
+	return false
 }
 
 func near(a, b, tolerance float64) bool { return math.Abs(a-b) <= tolerance }
 
 func TestBrowser(t *testing.T) {
-	browser := findBrowser()
-	if browser == "" {
-		t.Skip("no Chromium-family browser is installed")
-	}
+	browser := needBrowser(t)
 	t.Logf("using %s", browser)
 	dir := t.TempDir()
 	s := start(t, dir, "--no-open", "--port", freePort(t), "--data", filepath.Join(dir, "flags.json"))
@@ -363,9 +409,7 @@ func TestBrowser(t *testing.T) {
 		t.Fatalf("after placing: %+v", st)
 	}
 	flag := st.Flags[0]
-	if at := p.flagAt(flag.ID); !near(at.X, spot.X, 1.5) || !near(at.Y, spot.Y, 1.5) {
-		t.Errorf("clicked at %v but the flag is at %v", spot, at)
-	}
+	p.flagReaches(flag.ID, spot, 1.5)
 	p.screenshot("2-placed")
 
 	// Clicking elsewhere deselects; clicking the flag selects it in the tree.
@@ -377,9 +421,7 @@ func TestBrowser(t *testing.T) {
 	// Drag it.
 	p.drag(point{spot.X + 9, spot.Y - 21}, point{spot.X + 109, spot.Y + 39})
 	p.wait("the move to be saved", `document.querySelector("#toast-text").textContent.startsWith("Moved")`)
-	if at := p.flagAt(flag.ID); !near(at.X, spot.X+100, 1.5) || !near(at.Y, spot.Y+60, 1.5) {
-		t.Errorf("dragged by (100, 60) but the flag is at %v", at)
-	}
+	p.flagReaches(flag.ID, point{spot.X + 100, spot.Y + 60}, 1.5)
 	if moved := read().Flags[0]; moved.Lat >= flag.Lat || moved.Lon <= flag.Lon {
 		t.Errorf("dragged down and right, but %+v became %+v", flag, moved)
 	}
@@ -390,13 +432,10 @@ func TestBrowser(t *testing.T) {
 	p.typeText("48.8584, 2.2945")
 	p.enter()
 	p.wait("the coordinates to be saved", `document.querySelector("#lon").value === "2.2945"`)
-	time.Sleep(300 * time.Millisecond)
-	if f := read().Flags[0]; f.Lat != 48.8584 || f.Lon != 2.2945 {
-		t.Errorf("typed coordinates gave %+v", f)
+	if !eventually(func() bool { f := read().Flags[0]; return f.Lat == 48.8584 && f.Lon == 2.2945 }) {
+		t.Errorf("typed coordinates gave %+v", read().Flags[0])
 	}
-	if at := p.flagAt(flag.ID); !near(at.X, 750, 3) || !near(at.Y, 400, 3) {
-		t.Errorf("the flag should be centred at (750, 400), is at %v", at)
-	}
+	p.flagReaches(flag.ID, point{750, 400}, 3)
 	p.screenshot("3-flown")
 
 	// Quick presses of the zoom button add up, and the flag stays centred.
@@ -435,9 +474,11 @@ func TestBrowser(t *testing.T) {
 	before := read().Flags[0]
 	p.drag(point{at.X + 9, at.Y - 21}, point{at.X + 89, at.Y - 21})
 	p.wait("the 2D move to be saved", fmt.Sprintf(`document.querySelector("#lon").value !== "%v"`, before.Lon))
-	time.Sleep(300 * time.Millisecond)
-	if after := read().Flags[0]; after.Lon <= before.Lon || !near(after.Lat, before.Lat, 0.01) {
-		t.Errorf("dragged right on the flat map, but %+v became %+v", before, after)
+	if !eventually(func() bool {
+		after := read().Flags[0]
+		return after.Lon > before.Lon && near(after.Lat, before.Lat, 0.01)
+	}) {
+		t.Errorf("dragged right on the flat map, but %+v became %+v", before, read().Flags[0])
 	}
 
 	// Hiding the set removes its flags from the map only.
