@@ -2,6 +2,8 @@
 
 You can place named flags around the globe.
 
+![The globe with flags in three sets](docs/screenshot.png)
+
 ## Download and run
 
 flags is a single file. There is nothing to install, and it works without an
@@ -96,7 +98,12 @@ node --test
 ```
 
 `go test` also starts the built program and, if Chrome or Chromium is already
-installed, clicks through the real page.
+installed, clicks through the real page. To run the same tests on a finished
+binary, as CI does with every release file on a machine of its own kind:
+
+```sh
+FLAGS_TEST_BINARY=$PWD/dist/flags-linux-amd64 FLAGS_TEST_VERSION=v0.1.0 go test -count=1 ./e2e
+```
 
 Where things are:
 
@@ -108,11 +115,6 @@ Where things are:
 - `scripts/vendor.sh` refreshes the bundled CesiumJS and coastline data.
 
 To publish a release, push a tag such as `v0.1.0`.
-
-## Screenshot
-
-<!-- Replace this section with: ![flags](docs/screenshot.png) -->
-*Screenshot to come.*
 
 ## Licence
 
