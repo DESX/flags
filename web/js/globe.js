@@ -121,7 +121,7 @@ export class GlobeMap {
       }),
       label: this.labels.add({
         id,
-        font: "600 26px system-ui, 'Segoe UI', sans-serif",
+        font: LABEL_FONT,
         scale: 0.5,
         style: Cesium.LabelStyle.FILL_AND_OUTLINE,
         outlineColor: Cesium.Color.fromCssColorString(COLORS.space),
@@ -174,12 +174,10 @@ export class GlobeMap {
     const { left, right } = this.camera.frustum;
     const pixelsPerDegree = flat ? (this.widget.canvas.clientWidth / (right - left)) * METRES_PER_DEGREE : 0;
     for (const [id, entry] of this.flags) {
-      const shift = flat ? twinShift(entry.lon, entry.flag.name, pixelsPerDegree) : 0;
-      if (!shift) {
-        if (entry.twin) this.#removeMarker(entry.twin);
-        entry.twin = null;
-        continue;
-      }
+      const shift = flat ? twinShift(entry.lon, LABEL_LEFT + textWidth(entry.flag.name), pixelsPerDegree) : 0;
+      // Hidden rather than removed when not needed, which is much quicker.
+      if (entry.twin) entry.twin.billboard.show = entry.twin.label.show = shift !== 0;
+      if (!shift) continue;
       if (!entry.twin) {
         entry.twin = this.#addMarker(id);
         this.#styleMarker(entry.twin, entry.flag);
@@ -494,6 +492,21 @@ export class GlobeMap {
 const ICON = { width: 25, height: 34, poleX: 5, baseY: 30, labelY: 10, pixelRatio: 3 };
 const ICON_LEFT = -ICON.poleX;
 const LABEL_LEFT = ICON.width - ICON.poleX + 3;
+const LABEL_FONT = "600 26px system-ui, 'Segoe UI', sans-serif"; // drawn at half size
+const textWidths = new Map();
+const textMeasure = document.createElement("canvas").getContext("2d");
+
+/** How wide a flag's name is on the map in pixels, with its outline. */
+function textWidth(text) {
+  let width = textWidths.get(text);
+  if (width === undefined) {
+    textMeasure.font = LABEL_FONT;
+    width = textMeasure.measureText(text).width / 2 + 6;
+    textWidths.set(text, width);
+  }
+  return width;
+}
+
 const icons = new Map();
 
 function drawIcon(color, selected) {
