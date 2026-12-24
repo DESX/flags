@@ -118,10 +118,34 @@ func ParseDocument(raw []byte) (Document, error) {
 		f.Flag.Lat, f.Flag.Lon = *f.Lat, *f.Lon
 		d.Flags = append(d.Flags, f.Flag)
 	}
+	d.replaceDotIDs()
 	if err := d.normalize(); err != nil {
 		return Document{}, err
 	}
 	return d, nil
+}
+
+// replaceDotIDs gives new ids to items called "." or "..", which only
+// hand-written files have. No URL can contain them, so the API cannot reach
+// such items.
+func (d *Document) replaceDotIDs() {
+	fresh := map[string]string{".": newID(), "..": newID()}
+	replace := func(ids ...*string) {
+		for _, id := range ids {
+			if to, ok := fresh[*id]; ok {
+				*id = to
+			}
+		}
+	}
+	for i := range d.Folders {
+		replace(&d.Folders[i].ID, &d.Folders[i].ParentID)
+	}
+	for i := range d.Sets {
+		replace(&d.Sets[i].ID, &d.Sets[i].FolderID)
+	}
+	for i := range d.Flags {
+		replace(&d.Flags[i].ID, &d.Flags[i].SetID)
+	}
 }
 
 // normalize trims names and checks every rule the rest of the code relies on.
@@ -132,7 +156,7 @@ func (d *Document) normalize() error {
 			return invalid("an item has no id")
 		}
 		if id == "." || id == ".." {
-			return invalid("the id %q cannot be used", id) // no URL can contain it
+			return invalid("the id %q cannot be used", id) // see replaceDotIDs
 		}
 		if ids[id] {
 			return invalid("the id %q is used twice", id)
