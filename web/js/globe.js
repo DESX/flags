@@ -11,6 +11,7 @@ const FULL_VIEW = 14_500_000; // metres; the whole globe
 const FLAT_WORLD_WIDTH = 40_100_000;
 const CLOSE_VIEW = 3_000_000; // flying to a flag comes at least this close
 const DRAG_START_PIXELS = 4;
+const COASTING = 0.9; // how long the map coasts after a quick drag; Cesium's default
 
 export class GlobeMap {
   /**
@@ -241,12 +242,25 @@ export class GlobeMap {
     const drag = this.drag;
     if (!drag) return false;
     this.drag = null;
-    this.scene.screenSpaceCameraController.enableInputs = true;
+    this.#releaseMap();
     const entry = this.flags.get(drag.id);
     if (entry) this.#positionFlag(entry, entry.flag);
     this.#setCursor("");
     this.#wake();
     return drag.moved;
+  }
+
+  /**
+   * Lets the mouse move the map again after a flag drag. Cesium handles mouse
+   * movement once per frame, so wait for one; otherwise the last bit of the
+   * drag would turn the map too.
+   */
+  #releaseMap() {
+    const stop = this.scene.postRender.addEventListener(() => {
+      stop();
+      if (!this.drag) this.scene.screenSpaceCameraController.enableInputs = true;
+    });
+    this.#wake();
   }
 
   #listen() {
@@ -261,6 +275,10 @@ export class GlobeMap {
 
     on("LEFT_DOWN", ({ position }) => {
       const id = this.placing ? "" : this.#flagAt(position);
+      // Cesium lets the map coast after a quick drag, even one that moved a flag
+      // while its inputs were off. At 1 it does not coast at all.
+      const controller = this.scene.screenSpaceCameraController;
+      controller.inertiaSpin = controller.inertiaTranslate = id ? 1 : COASTING;
       if (!id) return;
       // Remember where the flag was gripped, so it does not jump on moving.
       const base = this.screenPosition(id);
@@ -271,7 +289,7 @@ export class GlobeMap {
         moved: false,
         where: null,
       };
-      this.scene.screenSpaceCameraController.enableInputs = false;
+      controller.enableInputs = false;
     });
 
     on("MOUSE_MOVE", ({ endPosition }) => {
@@ -295,7 +313,7 @@ export class GlobeMap {
       const drag = this.drag;
       if (!drag) return;
       this.drag = null;
-      this.scene.screenSpaceCameraController.enableInputs = true;
+      this.#releaseMap();
       this.#setCursor("");
       if (drag.where) this.callbacks.onMove(drag.id, drag.where);
     });
