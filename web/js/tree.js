@@ -36,7 +36,7 @@ function button(iconName, title, onClick) {
 
 export class Tree {
   /**
-   * callbacks: onSelect(id), onRename(id, name), onMove(id, targetId),
+   * callbacks: onSelect(id), onRename(id, name, options), onMove(id, targetId),
    * onToggleVisible(id), onAddFlag(setId), onMenu(id, x, y)
    */
   constructor(element, callbacks) {
@@ -68,7 +68,8 @@ export class Tree {
     saveCollapsed(this.collapsed);
   }
 
-  startRename(id) {
+  /** options are handed on to onRename(id, name, options). */
+  startRename(id, options) {
     this.renamingId = id;
     this.#draw();
     const input = this.element.querySelector("input.rename");
@@ -84,7 +85,7 @@ export class Tree {
       this.renamingId = "";
       this.#draw();
       this.element.focus({ preventScroll: true });
-      if (save && name && name !== input.defaultValue) this.callbacks.onRename(id, name);
+      if (save && name && name !== input.defaultValue) this.callbacks.onRename(id, name, options);
     };
     input.addEventListener("keydown", (e) => {
       e.stopPropagation();

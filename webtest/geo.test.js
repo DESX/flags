@@ -46,3 +46,13 @@ test("localGrid is empty when not needed or absurdly dense", () => {
   assert.deepEqual(g.localGrid({ west: -180, east: 180, south: -90, north: 90 }, 15), []);
   assert.deepEqual(g.localGrid({ west: -180, east: 180, south: -90, north: 90 }, 0.01), []);
 });
+
+test("twinShift finds flags reaching over the date line", () => {
+  assert.equal(g.twinShift(0, 60, 5), 0);
+  assert.equal(g.twinShift(170, 60, 5), -50);
+  assert.equal(g.twinShift(170, 60, 50), 0); // zoomed in, it is far away
+  assert.equal(g.twinShift(170, 260, 25), -250);
+  assert.equal(g.twinShift(-179, 60, 5), 5); // the dot at the foot of the pole
+  assert.equal(g.twinShift(-170, 60, 5), 0);
+  assert.ok(g.twinShift(180, 60, 5) < 0 && g.twinShift(-180, 60, 5) > 0);
+});

@@ -404,6 +404,7 @@ func TestBrowser(t *testing.T) {
 	p.typeText("Base camp")
 	p.enter()
 	p.wait("the new name", row+`?.textContent === "Base camp"`)
+	p.wait("no offer to undo a first name", `document.querySelector("#toast").hidden`)
 	st := read()
 	if len(st.Sets) != 1 || len(st.Flags) != 1 || st.Flags[0].Name != "Base camp" {
 		t.Fatalf("after placing: %+v", st)
@@ -451,13 +452,20 @@ func TestBrowser(t *testing.T) {
 		t.Errorf("three zoom steps went from %.0f to %.0f metres", height, closer)
 	}
 
-	// F2 renames, Delete removes, Ctrl+Z restores.
+	// F2 renames, Delete removes, Ctrl+Z takes either back.
 	p.clickOn(".row.flag .name")
-	p.key("F2", 113, 0)
-	p.wait("the name box", `document.activeElement.matches("input.rename")`)
-	p.typeText("Tower")
-	p.enter()
-	p.wait("the new name", selected+` === "Tower"`)
+	rename := func() {
+		p.key("F2", 113, 0)
+		p.wait("the name box", `document.activeElement.matches("input.rename")`)
+		p.typeText("Tower")
+		p.enter()
+		p.wait("the new name", selected+` === "Tower"`)
+		p.wait("the rename to be undoable", `document.querySelector("#toast-text").textContent === "Renamed “Base camp”"`)
+	}
+	rename()
+	p.key("z", 90, 2)
+	p.wait("the old name", selected+` === "Base camp"`)
+	rename()
 	p.key("Delete", 46, 0)
 	p.wait("the flag to go", "!"+row)
 	if n := len(read().Flags); n != 0 {

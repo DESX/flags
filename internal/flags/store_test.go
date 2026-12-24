@@ -194,6 +194,7 @@ func TestParseDocument(t *testing.T) {
 		"no coordinates": {`{"version":1,"sets":[{"id":"s","name":"S"}],"flags":[{"id":"f","name":"F","setId":"s","lat":1}]}`, "no coordinates"},
 		"duplicate id":   {`{"version":1,"folders":[{"id":"x","name":"A"},{"id":"x","name":"B"}]}`, "used twice"},
 		"missing id":     {`{"version":1,"folders":[{"name":"A"}]}`, "no id"},
+		"dot id twice":   {`{"version":1,"folders":[{"id":".","name":"A"},{"id":".","name":"B"}]}`, "used twice"},
 		"cycle":          {`{"version":1,"folders":[{"id":"a","name":"A","parentId":"b"},{"id":"b","name":"B","parentId":"a"}]}`, "inside itself"},
 		"bad colour":     {`{"version":1,"sets":[{"id":"s","name":"S","color":"red;x"}]}`, "not a colour"},
 	} {
@@ -207,6 +208,28 @@ func TestParseDocument(t *testing.T) {
 	if _, err := ParseDocument([]byte(`{"version":2}`)); !errors.Is(err, ErrNewerFormat) {
 		t.Errorf("got %v, want ErrNewerFormat", err)
 	}
+}
+
+func TestDotIDsAreReplaced(t *testing.T) {
+	doc, err := ParseDocument([]byte(`{"version":1,
+		"folders":[{"id":".","name":"A"},{"id":"b","name":"B","parentId":"."}],
+		"sets":[{"id":"..","name":"S","folderId":"."}],
+		"flags":[{"id":"f","name":"F","setId":"..","lat":0,"lon":0}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder, set := doc.Folders[0].ID, doc.Sets[0].ID
+	if folder == "." || set == ".." || folder == set {
+		t.Errorf("ids %q and %q", folder, set)
+	}
+	if doc.Folders[1].ParentID != folder || doc.Sets[0].FolderID != folder || doc.Flags[0].SetID != set {
+		t.Errorf("the items are no longer connected: %+v", doc)
+	}
+	s, _, err := Open(filepath.Join(t.TempDir(), "flags.json"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantInvalid(t, s.Restore(Items{Folders: []Folder{{ID: "..", Name: "A"}}}), "cannot be used")
 }
 
 func TestDamagedFile(t *testing.T) {

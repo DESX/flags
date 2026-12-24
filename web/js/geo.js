@@ -88,3 +88,19 @@ export function localGrid(view, step) {
 
 /** Rounds to about 10 cm, which is finer than a click can be. */
 export const roundDegrees = (v) => Math.round(v * 1e6) / 1e6 + 0;
+
+const FLAG_OVERHANG = 6; // pixels to the left of the foot
+
+/**
+ * How many pixels beyond the date line a flag's foot is, seen from the other
+ * side, if the flag may reach over the line on a flat map: negative east of the
+ * line, positive west of it. Otherwise 0. reach is how many pixels the flag and
+ * its name extend to the right of the foot.
+ */
+export function twinShift(lon, reach, pixelsPerDegree) {
+  const before = (180 - lon) * pixelsPerDegree;
+  if (before < reach) return -before || -1e-9;
+  const after = (lon + 180) * pixelsPerDegree;
+  if (after < FLAG_OVERHANG) return after || 1e-9;
+  return 0;
+}
