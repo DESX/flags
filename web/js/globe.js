@@ -14,6 +14,9 @@ const DRAG_START_PIXELS = 4;
 const METRES_PER_DEGREE = (Math.PI / 180) * 6_378_137; // on the flat map
 const LINE = 179.9999999; // the date line, but clearly on one side of it
 const COASTING = 0.9; // how long the map coasts after a quick drag; Cesium's default
+const ZOOM_COASTING = 0.8; // the same for the wheel
+const lessMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const finger = matchMedia("(pointer: coarse)");
 
 export class GlobeMap {
   /**
@@ -208,16 +211,34 @@ export class GlobeMap {
 
   showAll() {
     if (this.mode === "2d") this.#fly(0, 0, this.#flatWorldSize(), 1);
-    else this.#fly(this.#center().lon, 25, FULL_VIEW, 1);
+    else this.#fly(this.middle().lon, 25, FULL_VIEW, 1);
   }
 
   /** factor below 1 zooms in, above 1 zooms out. */
   zoom(factor) {
-    // Quick repeated presses build on where the last one is still heading.
-    const from = this.zoomGoal ?? { ...this.#center(), size: this.#viewSize() };
+    const from = this.#heading();
     const largest = this.mode === "2d" ? this.#flatWorldSize() : FULL_VIEW * 2;
-    const goal = { ...from, size: Cesium.Math.clamp(from.size * factor, 500, largest) };
-    if (this.#fly(goal.lon, goal.lat, goal.size, 0.35)) this.zoomGoal = goal;
+    this.#step({ ...from, size: Cesium.Math.clamp(from.size * factor, 500, largest) });
+  }
+
+  /** Moves the view by a quarter of its size per step, and returns its new middle. */
+  pan(right, up) {
+    const from = this.#heading();
+    const degrees = Math.min(from.size / 4 / METRES_PER_DEGREE, 30);
+    const lat = Cesium.Math.clamp(from.lat + up * degrees, -89, 89);
+    const across = Math.min(degrees / Math.cos(Cesium.Math.toRadians(from.lat)), 30);
+    const lon = ((from.lon + right * across + 540) % 360) - 180;
+    this.#step({ ...from, lat, lon });
+    return { lat, lon };
+  }
+
+  /** Quick repeated presses build on where the last one is still heading. */
+  #heading() {
+    return this.goal ?? { ...this.middle(), size: this.#viewSize() };
+  }
+
+  #step(goal) {
+    this.#fly(goal.lon, goal.lat, goal.size, 0.35, goal);
   }
 
   /**
@@ -231,12 +252,13 @@ export class GlobeMap {
   }
 
   /** Returns whether it set off: the map stays put while a flag is held. */
-  #fly(lon, lat, size, duration) {
+  #fly(lon, lat, size, duration, goal = null) {
+    if (lessMotion.matches) duration = 0;
     if (this.holding) return false;
     this.#forgetZoomAnchor();
     this.camera.cancelFlight();
-    this.zoomGoal = null;
-    const done = () => (this.zoomGoal = null);
+    this.goal = goal;
+    const done = () => (this.goal = null);
     this.camera.flyTo({ destination: this.#destination(lon, lat, size), duration, complete: done, cancel: done });
     this.#wake(duration * 1000 + 500);
     return true;
@@ -257,7 +279,7 @@ export class GlobeMap {
   }
 
   /** What the middle of the view looks at, or the point below the camera. */
-  #center() {
+  middle() {
     const { clientWidth: w, clientHeight: h } = this.widget.canvas;
     const middle = this.#toDegrees(new Cesium.Cartesian2(w / 2, h / 2));
     if (middle) return middle;
@@ -268,7 +290,7 @@ export class GlobeMap {
   setMode(mode) {
     if (mode === this.mode) return;
     this.cancelDrag();
-    const { lat, lon } = this.#center();
+    const { lat, lon } = this.middle();
     const size = Math.min(this.#viewSize(), FULL_VIEW);
     this.camera.cancelFlight();
     if (mode === "2d") this.scene.morphTo2D(0);
@@ -325,7 +347,13 @@ export class GlobeMap {
     // Cesium lets the map coast after a quick drag, even one that moved a flag
     // while its inputs were off. At 1 it does not coast at all.
     const controller = this.scene.screenSpaceCameraController;
-    const coast = (amount) => (controller.inertiaSpin = controller.inertiaTranslate = amount);
+    const coast = (amount) => (controller.inertiaSpin = controller.inertiaTranslate = lessMotion.matches ? 1 : amount);
+    const setMotion = () => {
+      coast(COASTING);
+      controller.inertiaZoom = lessMotion.matches ? 1 : ZOOM_COASTING;
+    };
+    setMotion();
+    lessMotion.addEventListener("change", setMotion);
 
     on("LEFT_CLICK", ({ position }) => {
       if (!this.placing) return this.callbacks.onSelect(this.#flagAt(position));
@@ -401,7 +429,12 @@ export class GlobeMap {
   }
 
   #flagAt(position) {
-    const picked = this.scene.pick(position, 7, 7);
+    const reach = finger.matches ? 25 : 7;
+    // Picking finds what is nearest, which must not be a line beside the flag.
+    const lines = [this.gridLines, this.fineGridLines, this.coastLines];
+    for (const collection of lines) collection.show = false;
+    const picked = this.scene.pick(position, reach, reach);
+    for (const collection of lines) collection.show = true;
     return this.flags.has(picked?.id) ? picked.id : "";
   }
 

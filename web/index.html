@@ -10,7 +10,7 @@
   <script src="js/app.js" type="module"></script>
 </head>
 <body>
-  <aside id="pane">
+  <aside id="pane" aria-label="Flags">
     <header>
       <button id="add-flag" class="primary" type="button">Add flag</button>
       <button id="new-set" type="button" title="A set holds flags">New set</button>
@@ -26,7 +26,7 @@
       <p class="hint">Flags live in sets, and sets can go in folders. You can sort that out later.</p>
     </div>
 
-    <form id="details" hidden autocomplete="off">
+    <form id="details" aria-labelledby="details-name" hidden autocomplete="off">
       <h2 id="details-name"></h2>
       <div class="fields">
         <label>Latitude <input id="lat" inputmode="text" spellcheck="false" aria-describedby="details-note"></label>
@@ -46,9 +46,11 @@
 
   <main id="stage">
     <div id="map"></div>
-    <div id="placing" class="panel" role="status" hidden>
+    <div id="middle" aria-hidden="true"></div>
+    <div id="placing" class="panel" role="group" aria-labelledby="placing-text" hidden>
       <span id="placing-text">Click the map to place a flag</span>
-      <label id="placing-choice">in <select id="placing-set"></select></label>
+      <label id="placing-choice">in <select id="placing-set" aria-label="Set for the new flag"></select></label>
+      <button id="placing-middle" type="button">Use the middle</button>
       <button id="placing-cancel" type="button">Cancel <kbd>Esc</kbd></button>
     </div>
     <div id="view" class="panel" role="group" aria-label="View">
@@ -60,13 +62,15 @@
       <button id="zoom-out" type="button" title="Zoom out" aria-label="Zoom out">&minus;</button>
       <button id="zoom-all" type="button" title="Show the whole world" aria-label="Show the whole world">&#8857;</button>
     </div>
-    <output id="position"></output>
-    <div id="toast" class="panel" role="status" hidden>
+    <output id="position" aria-live="off"></output>
+    <div id="toast" class="panel" hidden>
       <span id="toast-text"></span>
       <button id="toast-undo" type="button">Undo</button>
       <button id="toast-close" type="button" aria-label="Close">&times;</button>
     </div>
   </main>
+  <!-- Always there: screen readers miss messages in elements that were hidden. -->
+  <div id="announcer" class="visually-hidden" role="status"></div>
 
   <div id="menu" class="panel" role="menu" hidden></div>
 
