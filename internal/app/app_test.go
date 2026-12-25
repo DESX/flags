@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -288,5 +289,64 @@ func TestWriteFileAtomic(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(filepath.Dir(path)); len(entries) != 1 {
 		t.Errorf("leftover files: %v", entries)
+	}
+}
+
+// failingFile is a temporary file that fails at one step, as on a full disk.
+type failingFile struct {
+	tempFile
+	step string // "write", "sync" or "close"
+}
+
+var errDiskFull = errors.New("no space left on device")
+
+func (f failingFile) Write(p []byte) (int, error) {
+	if f.step == "write" {
+		n, _ := f.tempFile.Write(p[:len(p)/2]) // a short write, then the error
+		return n, errDiskFull
+	}
+	return f.tempFile.Write(p)
+}
+
+func (f failingFile) Sync() error {
+	if f.step == "sync" {
+		return errDiskFull
+	}
+	return f.tempFile.Sync()
+}
+
+func (f failingFile) Close() error {
+	err := f.tempFile.Close()
+	if f.step == "close" {
+		return errDiskFull
+	}
+	return err
+}
+
+// A save that fails half way must leave the old file as it was, and nothing
+// else behind it.
+func TestFailedWriteKeepsTheOldFile(t *testing.T) {
+	real := createTemp
+	defer func() { createTemp = real }()
+	for _, step := range []string{"write", "sync", "close"} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "f")
+		write(t, path, "the old content")
+		createTemp = func(dir, pattern string) (tempFile, error) {
+			f, err := real(dir, pattern)
+			if err != nil {
+				return nil, err
+			}
+			return failingFile{f, step}, nil
+		}
+		if err := WriteFileAtomic(path, []byte("the new, longer content")); !errors.Is(err, errDiskFull) {
+			t.Errorf("%s fails: got error %v", step, err)
+		}
+		if got, _ := os.ReadFile(path); string(got) != "the old content" {
+			t.Errorf("%s fails: the file now holds %q", step, got)
+		}
+		if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+			t.Errorf("%s fails: leftover files %v", step, entries)
+		}
 	}
 }

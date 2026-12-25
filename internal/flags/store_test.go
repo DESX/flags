@@ -302,3 +302,57 @@ func TestConcurrentChanges(t *testing.T) {
 		t.Errorf("reloaded %d flags, error %v", len(again.Snapshot().Flags), err)
 	}
 }
+
+// A data file that exists but cannot be read must never count as empty: the
+// next save would replace the user's flags with nothing.
+func TestUnreadableDataFileIsAnError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "flags.json")
+	if err := os.Mkdir(path, 0o755); err != nil { // reading a folder fails, and not with ErrNotExist
+		t.Fatal(err)
+	}
+	for _, mayReplace := range []bool{false, true} {
+		if s, _, err := Open(path, mayReplace); err == nil || s != nil {
+			t.Errorf("mayReplace=%v: Open gave a store for a file it could not read", mayReplace)
+		}
+	}
+	if info, err := os.Stat(path); err != nil || !info.IsDir() {
+		t.Errorf("the unreadable path was moved or changed: %v", err)
+	}
+}
+
+// The same with a file this user may not read, where permissions apply.
+func TestDataFileWithoutReadPermissionIsAnError(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("needs file permissions that apply to this user")
+	}
+	path := filepath.Join(t.TempDir(), "flags.json")
+	if err := os.WriteFile(path, []byte(`{"version":1}`), 0o200); err != nil {
+		t.Fatal(err)
+	}
+	for _, mayReplace := range []bool{false, true} {
+		if _, _, err := Open(path, mayReplace); err == nil {
+			t.Errorf("mayReplace=%v: Open went on without reading the file", mayReplace)
+		}
+	}
+}
+
+// A damaged file that cannot be set aside must stop the program; going on
+// with an empty document would overwrite the file at the first save.
+func TestDamagedFileThatCannotMoveIsAnError(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("needs folder permissions that apply to this user")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "flags.json")
+	if err := os.WriteFile(path, []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	os.Chmod(dir, 0o555)
+	defer os.Chmod(dir, 0o755)
+	if s, _, err := Open(path, true); err == nil || s != nil {
+		t.Error("Open went on with an empty document although the damaged file stayed in place")
+	}
+	if raw, _ := os.ReadFile(path); string(raw) != "{not json" {
+		t.Errorf("the damaged file was changed to %q", raw)
+	}
+}

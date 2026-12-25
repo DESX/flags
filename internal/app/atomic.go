@@ -1,11 +1,25 @@
 package app
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"time"
 )
+
+// tempFile is the part of *os.File that WriteFileAtomic uses.
+type tempFile interface {
+	io.Writer
+	Sync() error
+	Close() error
+	Name() string
+	Chmod(os.FileMode) error
+}
+
+// createTemp is a variable so that tests can make a write, sync or close
+// fail, as on a full disk.
+var createTemp = func(dir, pattern string) (tempFile, error) { return os.CreateTemp(dir, pattern) }
 
 // WriteFileAtomic replaces path so that a crash or power cut leaves either the
 // old or the new content, never a mixture.
@@ -18,7 +32,7 @@ func WriteFileAtomic(path string, content []byte) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	tmp, err := createTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
