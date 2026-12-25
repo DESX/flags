@@ -43,7 +43,7 @@ jobs:
 
   # The page in the engines of Firefox, Safari and Chrome.
   browsers:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # this Playwright version does not know later ones
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
