@@ -205,3 +205,25 @@ func TestAPIReachesItemsWithOddIDs(t *testing.T) {
 		}
 	}
 }
+
+// A request that is partly wrong is refused as a whole and changes nothing.
+func TestAPIRefusesPartlyWrongRequests(t *testing.T) {
+	c := newClient(t)
+	set := c.do("POST", "/api/sets", `{"name":"S"}`, 201)["id"]
+	flag := c.do("POST", "/api/flags", fmt.Sprintf(`{"name":"F","setId":%q,"lat":1,"lon":2}`, set), 201)["id"]
+	for _, body := range []string{
+		fmt.Sprintf(`{"name":"x","setId":%q,"lat":1}`, set),
+		fmt.Sprintf(`{"name":"x","setId":%q,"lon":1}`, set),
+	} {
+		c.do("POST", "/api/flags", body, 400)
+	}
+	c.do("PATCH", fmt.Sprintf("/api/flags/%s", flag), `{"name":"Renamed","lat":"north"}`, 400)
+	c.do("PATCH", fmt.Sprintf("/api/sets/%s", set), `{"name":"Renamed","visible":"no"}`, 400)
+	s := c.do("GET", "/api/state", "", 200)
+	if f := s["flags"].([]any); len(f) != 1 || f[0].(map[string]any)["name"] != "F" {
+		t.Errorf("flags %v", f)
+	}
+	if sets := s["sets"].([]any); sets[0].(map[string]any)["name"] != "S" {
+		t.Errorf("sets %v", sets)
+	}
+}

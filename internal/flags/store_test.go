@@ -356,3 +356,31 @@ func TestDamagedFileThatCannotMoveIsAnError(t *testing.T) {
 		t.Errorf("the damaged file was changed to %q", raw)
 	}
 }
+
+// Names in a file are held to the same rules as names typed in the page.
+func TestNamesInAFileAreCheckedAndTidied(t *testing.T) {
+	doc, err := ParseDocument([]byte(`{"version":1,
+		"folders":[{"id":"d","name":" A\tfolder "}],
+		"sets":[{"id":"s","name":"  A\n set "}],
+		"flags":[{"id":"f","name":" A  flag","setId":"s","lat":0,"lon":0}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Folders[0].Name != "A folder" || doc.Sets[0].Name != "A set" || doc.Flags[0].Name != "A flag" {
+		t.Errorf("names not tidied: %q %q %q", doc.Folders[0].Name, doc.Sets[0].Name, doc.Flags[0].Name)
+	}
+	long := strings.Repeat("x", maxNameLength+1)
+	for name, in := range map[string]string{
+		"empty set name":  `{"version":1,"sets":[{"id":"s","name":" "}]}`,
+		"empty flag name": `{"version":1,"sets":[{"id":"s","name":"S"}],"flags":[{"id":"f","name":"","setId":"s","lat":0,"lon":0}]}`,
+		"long set name":   `{"version":1,"sets":[{"id":"s","name":"` + long + `"}]}`,
+		"long flag name":  `{"version":1,"sets":[{"id":"s","name":"S"}],"flags":[{"id":"f","name":"` + long + `","setId":"s","lat":0,"lon":0}]}`,
+	} {
+		_, err := ParseDocument([]byte(in))
+		if err == nil {
+			t.Errorf("%s: accepted", name)
+			continue
+		}
+		wantInvalid(t, err, "name")
+	}
+}

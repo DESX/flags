@@ -85,3 +85,40 @@ func TestVersion(t *testing.T) {
 		t.Errorf("--version: %v, %q", err, out)
 	}
 }
+
+// A damaged default file is set aside, and the user is told where it went, in
+// the console and in the page.
+func TestDamagedDefaultFileIsSetAsideAndReported(t *testing.T) {
+	dir := t.TempDir()
+	s := start(t, dir, "--no-open", "--port", freePort(t))
+	var data string
+	for _, line := range s.output {
+		if path, ok := strings.CutPrefix(line, "Data:     "); ok {
+			data = path
+		}
+	}
+	s.stop()
+	if !strings.HasPrefix(data, dir) {
+		t.Fatalf("the default data file %q is outside the test folder", data)
+	}
+	if err := os.MkdirAll(filepath.Dir(data), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(data, []byte(`{"version":1,"fol`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s = start(t, dir, "--no-open", "--port", freePort(t))
+	kept, _ := filepath.Glob(data + ".damaged-*")
+	if len(kept) != 1 {
+		t.Fatalf("damaged file not kept: %v", kept)
+	}
+	if !s.printed("Warning:  the data file was damaged; it was kept as " + kept[0] + " and an empty one was started") {
+		t.Errorf("no warning in the console: %q", s.output)
+	}
+	var got struct{ Notice string }
+	s.call(t, "GET", "/api/state", nil, &got, 200)
+	if !strings.Contains(got.Notice, kept[0]) {
+		t.Errorf("the page is not told: notice %q", got.Notice)
+	}
+}
