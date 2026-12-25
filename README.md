@@ -43,11 +43,14 @@ xattr -d com.apple.quarantine flags-darwin-arm64   # it is not signed
 - Flags live in sets, and sets can go in folders. Drag things around in the
   tree, or right-click for everything you can do with them.
 - The eye next to a set hides or shows its flags.
+- Without a mouse: **Add flag**, then Enter puts a flag in the middle of the map.
 - **Export** saves everything to a file, and **Import** reads one back.
 
 | Key | Does |
 | --- | --- |
-| Arrow keys | Move through the tree |
+| Arrow keys | Move through the tree, or move the map |
+| Shift+F10, Menu | Open the menu of the selected row |
+| + and - | Zoom, when the map has the focus |
 | F2 | Rename |
 | Delete | Delete, with everything inside |
 | Ctrl+Z | Undo a delete, a move, a rename or an import |
@@ -107,6 +110,16 @@ FLAGS_TEST_BINARY=$PWD/dist/flags-linux-amd64 FLAGS_TEST_VERSION=v0.1.0 go test 
 
 CI does this with every release file on a machine of its own kind. The Linux ARM
 machine has no browser, so there only the page itself goes untested.
+
+`node --test` can use the page in Firefox, WebKit (the engine of Safari) and
+Chromium as well, with a mouse, a keyboard and touch. That needs Playwright, and on
+Linux without a screen also `xvfb-run` in front of the last line:
+
+```sh
+npm install --no-save --no-package-lock playwright-core@1.49.1
+npx playwright-core install chromium firefox webkit
+node --test webtest/browsers.test.js
+```
 
 Where things are:
 
