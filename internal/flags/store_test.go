@@ -189,14 +189,16 @@ func TestParseDocument(t *testing.T) {
 	}
 
 	for name, c := range map[string]struct{ in, want string }{
-		"not JSON":       {`hello`, "not a valid flags file"},
-		"other JSON":     {`{"a":1}`, "version number is missing"},
-		"no coordinates": {`{"version":1,"sets":[{"id":"s","name":"S"}],"flags":[{"id":"f","name":"F","setId":"s","lat":1}]}`, "no coordinates"},
-		"duplicate id":   {`{"version":1,"folders":[{"id":"x","name":"A"},{"id":"x","name":"B"}]}`, "used twice"},
-		"missing id":     {`{"version":1,"folders":[{"name":"A"}]}`, "no id"},
-		"dot id twice":   {`{"version":1,"folders":[{"id":".","name":"A"},{"id":".","name":"B"}]}`, "used twice"},
-		"cycle":          {`{"version":1,"folders":[{"id":"a","name":"A","parentId":"b"},{"id":"b","name":"B","parentId":"a"}]}`, "inside itself"},
-		"bad colour":     {`{"version":1,"sets":[{"id":"s","name":"S","color":"red;x"}]}`, "not a colour"},
+		"not JSON":        {`hello`, "not a valid flags file"},
+		"other JSON":      {`{"a":1}`, "version number is missing"},
+		"no coordinates":  {`{"version":1,"sets":[{"id":"s","name":"S"}],"flags":[{"id":"f","name":"F","setId":"s","lat":1}]}`, "no coordinates"},
+		"duplicate id":    {`{"version":1,"folders":[{"id":"x","name":"A"},{"id":"x","name":"B"}]}`, "used twice"},
+		"missing id":      {`{"version":1,"folders":[{"name":"A"}]}`, "no id"},
+		"dot id twice":    {`{"version":1,"folders":[{"id":".","name":"A"},{"id":".","name":"B"}]}`, `the id "." is used twice`},
+		"slash id twice":  {`{"version":1,"sets":[{"id":"/","name":"A"},{"id":"/","name":"B"}]}`, `the id "/" is used twice`},
+		"slash as parent": {`{"version":1,"sets":[{"id":"/","name":"A","folderId":"/"}]}`, `folder "/" does not exist`},
+		"cycle":           {`{"version":1,"folders":[{"id":"a","name":"A","parentId":"b"},{"id":"b","name":"B","parentId":"a"}]}`, "inside itself"},
+		"bad colour":      {`{"version":1,"sets":[{"id":"s","name":"S","color":"red;x"}]}`, "not a colour"},
 	} {
 		_, err := ParseDocument([]byte(c.in))
 		if err == nil {

@@ -99,11 +99,40 @@ export class Tree {
 
   #draw() {
     this.rows = visibleRows(this.tree, this.collapsed);
-    this.element.replaceChildren(...this.rows.map((row) => this.#drawRow(row)));
+    const hadFocus = this.element.contains(document.activeElement);
+    // Rows that stay the same keep their element. A click is lost if its row is
+    // replaced while the button is down, and Firefox loses double clicks too.
+    const old = new Map([...this.element.children].map((row) => [row.drawnFrom, row]));
+    const rows = this.rows.map((row) => {
+      const key = this.#rowKey(row);
+      const element = old.get(key) ?? this.#drawRow(row);
+      old.delete(key);
+      element.drawnFrom = key;
+      element.classList.toggle("selected", row.node.id === this.selectedId);
+      element.setAttribute("aria-selected", row.node.id === this.selectedId);
+      return element;
+    });
+    for (const row of old.values()) row.remove();
+    rows.forEach((row, i) => {
+      if (this.element.children[i] !== row) this.element.insertBefore(row, this.element.children[i] ?? null);
+    });
+    if (hadFocus && !this.element.contains(document.activeElement)) this.element.focus({ preventScroll: true });
     const selected = this.element.querySelector(".selected");
     selected?.scrollIntoView({ block: "nearest" });
     if (selected) this.element.setAttribute("aria-activedescendant", selected.id);
     else this.element.removeAttribute("aria-activedescendant");
+  }
+
+  #setOf(node) {
+    return node.kind === "set" ? node.item
+      : node.kind === "flag" ? this.doc.sets.find((s) => s.id === node.item.setId) : null;
+  }
+
+  /** Everything #drawRow makes use of, except the selection. */
+  #rowKey({ node, depth, open }) {
+    const set = this.#setOf(node);
+    return JSON.stringify([node.id, node.kind, node.name, depth, open, node.children.length > 0,
+      set?.id, set?.color, set?.visible, node.id === this.renamingId]);
   }
 
   #drawRow({ node, depth, open }) {
@@ -113,12 +142,11 @@ export class Tree {
     row.dataset.id = node.id;
     row.setAttribute("role", "treeitem");
     row.setAttribute("aria-level", depth + 1);
-    row.setAttribute("aria-selected", node.id === this.selectedId);
     row.style.setProperty("--depth", depth);
-    if (node.id === this.selectedId) row.classList.add("selected");
-    const set = node.kind === "set" ? node.item
-      : node.kind === "flag" ? this.doc.sets.find((s) => s.id === node.item.setId) : null;
+    const set = this.#setOf(node);
     if (set && !set.visible) row.classList.add("hidden-set");
+    // Otherwise the names of the buttons would be read as part of the name.
+    row.setAttribute("aria-label", `${node.name}, ${node.kind}${set && !set.visible ? ", hidden on the map" : ""}`);
 
     const chevron = icon("chevron");
     if (node.children.length) {
@@ -248,6 +276,13 @@ export class Tree {
       case "Enter":
         if (row) this.callbacks.onSelect(row.node.id);
         break;
+      case "F10":
+      case "ContextMenu": {
+        if (!row || (e.key === "F10" && !e.shiftKey)) return;
+        const box = document.getElementById(`row-${row.node.id}`).getBoundingClientRect();
+        this.callbacks.onMenu(row.node.id, box.left + 24, box.bottom);
+        break;
+      }
       default: return;
     }
     e.preventDefault();

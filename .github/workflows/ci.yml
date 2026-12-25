@@ -41,6 +41,24 @@ jobs:
           FLAGS_TEST_NEED_BROWSER: 1
       - run: node --test
 
+  # The page in the engines of Firefox, Safari and Chrome.
+  browsers:
+    runs-on: ubuntu-24.04 # this Playwright version does not know later ones
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: npm install --no-save --no-package-lock playwright-core@1.49.1
+      - run: npx playwright-core install --with-deps chromium firefox webkit
+      - run: xvfb-run -a node --test webtest/browsers.test.js
+        env:
+          FLAGS_TEST_ENGINES: chromium,firefox,webkit
+
   build:
     strategy:
       fail-fast: false
@@ -138,7 +156,7 @@ jobs:
 
   release:
     if: github.ref_type == 'tag'
-    needs: [test, build, linux-distributions, release-binaries]
+    needs: [test, browsers, build, linux-distributions, release-binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -122,6 +122,9 @@ func openPage(t *testing.T, browser, url string) *page {
 	}
 	p.send("Emulation.setDeviceMetricsOverride", map[string]any{
 		"width": 1200, "height": 800, "deviceScaleFactor": 1, "mobile": false}, nil)
+	// Windows and macOS machines in a data centre often have animations off.
+	p.send("Emulation.setEmulatedMedia", map[string]any{"features": []map[string]string{
+		{"name": "prefers-reduced-motion", "value": "no-preference"}}}, nil)
 	p.send("Page.navigate", map[string]any{"url": url}, nil)
 	return p
 }

@@ -30,10 +30,21 @@ function render() {
   map?.setFlags(model.flagsToDraw(doc));
   map?.select(selectedId);
   const empty = !doc.folders.length && !doc.sets.length && !doc.flags.length;
+  const hadFocus = $(empty ? "tree" : "empty").contains(document.activeElement);
   $("empty").hidden = !empty;
   $("tree").hidden = empty;
+  if (hadFocus) focusTree();
   renderDetails();
   if (placing) renderPlacing();
+}
+
+/** The place to go when what had the focus disappears. */
+function focusTree() {
+  $($("tree").hidden ? "empty-add" : "tree").focus({ preventScroll: true });
+}
+
+function announce(text) {
+  $("announcer").textContent = text;
 }
 
 /** Runs a change, refreshes, and shows any failure instead of throwing. */
@@ -136,18 +147,27 @@ async function undo(entry = undoStack.at(-1)) {
 
 // ---- placing ----
 
+let focusBeforePlacing = null;
+
 function startPlacing(setId = model.targetSet(doc, selectedId, lastSetId)) {
   if (!map) return toast("Flags cannot be placed because the map is not available in this browser.");
   lastSetId = setId;
+  if (!placing) focusBeforePlacing = document.activeElement;
   placing = true;
   map.setPlacing(true);
   renderPlacing();
+  $("placing-middle").focus();
+  announce("Click the map to place a flag, or press Enter to use the middle of the map. Escape cancels.");
 }
 
 function stopPlacing() {
   placing = false;
   map?.setPlacing(false);
+  const hadFocus = $("placing").contains(document.activeElement);
   $("placing").hidden = true;
+  if (!hadFocus) return;
+  if (focusBeforePlacing?.checkVisibility()) focusBeforePlacing.focus();
+  else focusTree();
 }
 
 function renderPlacing() {
@@ -235,11 +255,19 @@ function toast(text, { undo: entry = null, sticky = false } = {}) {
   $("toast-text").textContent = text;
   $("toast-undo").hidden = !entry;
   $("toast").hidden = false;
-  if (!sticky) toastTimer = setTimeout(hideToast, entry ? 10_000 : 5_000);
+  announce(text);
+  const expire = () => {
+    // Not while someone is on their way to its buttons.
+    if ($("toast").contains(document.activeElement)) toastTimer = setTimeout(expire, 5_000);
+    else hideToast();
+  };
+  if (!sticky) toastTimer = setTimeout(expire, entry ? 10_000 : 5_000);
 }
 
 function hideToast() {
+  const hadFocus = $("toast").contains(document.activeElement);
   $("toast").hidden = true;
+  if (hadFocus) focusTree();
 }
 
 function openMenu(id, x, y) {
@@ -260,6 +288,7 @@ function openMenu(id, x, y) {
   entries.push(["Delete", "Del", () => remove(id)]);
 
   const menu = $("menu");
+  menu.setAttribute("aria-label", item.name);
   menu.replaceChildren(...entries.map(([label, key, run]) => {
     const b = document.createElement("button");
     b.type = "button";
@@ -281,7 +310,7 @@ function openMenu(id, x, y) {
 function closeMenu() {
   if ($("menu").hidden) return false;
   $("menu").hidden = true;
-  $("tree").focus({ preventScroll: true });
+  focusTree();
   return true;
 }
 
@@ -341,6 +370,7 @@ $("empty-add").addEventListener("click", () => startPlacing());
 $("new-set").addEventListener("click", () => createContainer("set"));
 $("new-folder").addEventListener("click", () => createContainer("folder"));
 $("placing-cancel").addEventListener("click", stopPlacing);
+$("placing-middle").addEventListener("click", () => place(map.middle()));
 $("placing-set").addEventListener("change", (e) => (lastSetId = e.target.value));
 $("toast-undo").addEventListener("click", () => undo(toastUndo));
 $("toast-close").addEventListener("click", hideToast);
@@ -368,11 +398,28 @@ for (const mode of ["3d", "2d"]) {
 document.addEventListener("pointerdown", (e) => {
   if (!$("menu").contains(e.target)) closeMenu();
 });
+// The key that opened the menu may ask for the browser's own menu as well.
+$("menu").addEventListener("contextmenu", (e) => e.preventDefault());
 $("menu").addEventListener("keydown", (e) => {
+  if (e.key === "Tab") closeMenu();
   const step = { ArrowDown: "nextElementSibling", ArrowUp: "previousElementSibling" }[e.key];
   if (!step) return;
   e.preventDefault();
   document.activeElement[step]?.focus();
+});
+
+const panKeys = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
+$("map").addEventListener("keydown", (e) => {
+  if (!map || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (panKeys[e.key]) {
+    const where = model.formatPosition(map.pan(...panKeys[e.key]), 1);
+    $("position").textContent = where;
+    announce(where);
+  } else if (e.key === "+" || e.key === "=") map.zoom(0.5);
+  else if (e.key === "-") map.zoom(2);
+  else if (e.key === "Enter" && placing) place(map.middle());
+  else return;
+  e.preventDefault();
 });
 
 document.addEventListener("keydown", (e) => {
@@ -385,7 +432,7 @@ document.addEventListener("keydown", (e) => {
     } else if (Object.values(inputs).includes(e.target)) {
       e.target.value = e.target.dataset.saved;
       renderDetails();
-      e.target.blur();
+      focusTree();
     }
     return;
   }
@@ -420,6 +467,9 @@ async function start() {
       onHover: (where) => ($("position").textContent = where ? model.formatPosition(where) : ""),
       onError: (message) => toast(message, { sticky: true }),
     });
+    $("map").tabIndex = 0;
+    $("map").setAttribute("role", "application");
+    $("map").setAttribute("aria-label", "Map. Arrow keys move it, plus and minus zoom.");
     map.loadCoastline("data/ne_110m_coastline.geojson").catch((error) => toast(error.message));
   } catch (error) {
     console.error(error);
