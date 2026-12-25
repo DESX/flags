@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -192,6 +193,11 @@ func TestGuard(t *testing.T) {
 		{"opaque origin", true, "DELETE", "localhost:8080", "null", "", 403},
 		{"form post", true, "POST", "localhost:8080", "", "text/plain", 415},
 		{"delete", true, "DELETE", "localhost:8080", "", "", 200},
+		{"cross-site patch", true, "PATCH", "localhost:8080", "https://evil.example", "application/json", 403},
+		{"cross-site put", true, "PUT", "localhost:8080", "https://evil.example", "application/json", 403},
+		{"upper-case host", true, "GET", "LOCALHOST:8080", "", "", 200},
+		{"upper-case origin", true, "POST", "localhost:8080", "http://LOCALHOST:8080", "application/json", 200},
+		{"rebinding on 127.0.0.1", true, "GET", "evil.example", "", "", 403},
 	} {
 		r := httptest.NewRequest(c.method, "/api/x", nil)
 		r.Host = c.host
@@ -203,6 +209,9 @@ func TestGuard(t *testing.T) {
 		guard(c.loopback, ok).ServeHTTP(w, r)
 		if w.Code != c.want {
 			t.Errorf("%s: status %d, want %d", c.name, w.Code, c.want)
+		}
+		if w.Header().Get("X-Content-Type-Options") != "nosniff" || w.Header().Get("Content-Security-Policy") == "" {
+			t.Errorf("%s: security headers missing: %v", c.name, w.Header())
 		}
 	}
 }
@@ -225,6 +234,9 @@ func TestStaticHandler(t *testing.T) {
 		t.Errorf("index: %d %q %v", w.Code, w.Body, w.Header())
 	}
 	js := get("/js/a.js", "")
+	if got := js.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Errorf("Cache-Control %q: an upgrade would not show until the cache expires", got)
+	}
 	if js.Header().Get("Content-Type") != "text/javascript; charset=utf-8" {
 		t.Errorf("script type %q", js.Header().Get("Content-Type"))
 	}
@@ -288,5 +300,121 @@ func TestWriteFileAtomic(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(filepath.Dir(path)); len(entries) != 1 {
 		t.Errorf("leftover files: %v", entries)
+	}
+}
+
+// failingFile is a temporary file that fails at one step, as on a full disk.
+type failingFile struct {
+	tempFile
+	step string // "write", "sync" or "close"
+}
+
+var errDiskFull = errors.New("no space left on device")
+
+func (f failingFile) Write(p []byte) (int, error) {
+	if f.step == "write" {
+		n, _ := f.tempFile.Write(p[:len(p)/2]) // a short write, then the error
+		return n, errDiskFull
+	}
+	return f.tempFile.Write(p)
+}
+
+func (f failingFile) Sync() error {
+	if f.step == "sync" {
+		return errDiskFull
+	}
+	return f.tempFile.Sync()
+}
+
+func (f failingFile) Close() error {
+	err := f.tempFile.Close()
+	if f.step == "close" {
+		return errDiskFull
+	}
+	return err
+}
+
+// A save that fails half way must leave the old file as it was, and nothing
+// else behind it.
+func TestFailedWriteKeepsTheOldFile(t *testing.T) {
+	real := createTemp
+	defer func() { createTemp = real }()
+	for _, step := range []string{"write", "sync", "close"} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "f")
+		write(t, path, "the old content")
+		createTemp = func(dir, pattern string) (tempFile, error) {
+			f, err := real(dir, pattern)
+			if err != nil {
+				return nil, err
+			}
+			return failingFile{f, step}, nil
+		}
+		if err := WriteFileAtomic(path, []byte("the new, longer content")); !errors.Is(err, errDiskFull) {
+			t.Errorf("%s fails: got error %v", step, err)
+		}
+		if got, _ := os.ReadFile(path); string(got) != "the old content" {
+			t.Errorf("%s fails: the file now holds %q", step, got)
+		}
+		if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+			t.Errorf("%s fails: leftover files %v", step, entries)
+		}
+	}
+}
+
+// "localhost" must hold both loopback addresses, or another program could take
+// [::1] on the same port and get the browser's requests.
+func TestListenOnLocalhostHoldsBothAddresses(t *testing.T) {
+	probe, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skip("no IPv6 loopback here")
+	}
+	probe.Close()
+	listeners, port, err := Listen("localhost", 20100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, l := range listeners {
+		defer l.Close()
+		got = append(got, l.Addr().String())
+	}
+	want := []string{fmt.Sprintf("127.0.0.1:%d", port), fmt.Sprintf("[::1]:%d", port)}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("listening on %v, want %v", got, want)
+	}
+}
+
+// The port asked for is kept as close as possible: the next free one, not any.
+func TestListenTakesTheNextFreePort(t *testing.T) {
+	busy, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	port := busy.Addr().(*net.TCPAddr).Port
+	if port+portAttempts > 65535 {
+		t.Skip("the busy port is too close to the end of the range")
+	}
+	listeners, got, err := Listen("127.0.0.1", port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range listeners {
+		l.Close()
+	}
+	if got <= port || got >= port+portAttempts {
+		t.Errorf("got port %d, want one just after %d", got, port)
+	}
+}
+
+func TestIsLoopback(t *testing.T) {
+	for bind, want := range map[string]bool{
+		"localhost": true, "127.0.0.1": true, "127.0.0.2": true, "::1": true,
+		"0.0.0.0": false, "::": false, "192.168.1.5": false, "10.0.0.1": false, "box.lan": false, "": false,
+	} {
+		if got := isLoopback(bind); got != want {
+			t.Errorf("isLoopback(%q) = %v, want %v", bind, got, want)
+		}
 	}
 }

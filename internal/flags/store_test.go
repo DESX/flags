@@ -302,3 +302,85 @@ func TestConcurrentChanges(t *testing.T) {
 		t.Errorf("reloaded %d flags, error %v", len(again.Snapshot().Flags), err)
 	}
 }
+
+// A data file that exists but cannot be read must never count as empty: the
+// next save would replace the user's flags with nothing.
+func TestUnreadableDataFileIsAnError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "flags.json")
+	if err := os.Mkdir(path, 0o755); err != nil { // reading a folder fails, and not with ErrNotExist
+		t.Fatal(err)
+	}
+	for _, mayReplace := range []bool{false, true} {
+		if s, _, err := Open(path, mayReplace); err == nil || s != nil {
+			t.Errorf("mayReplace=%v: Open gave a store for a file it could not read", mayReplace)
+		}
+	}
+	if info, err := os.Stat(path); err != nil || !info.IsDir() {
+		t.Errorf("the unreadable path was moved or changed: %v", err)
+	}
+}
+
+// The same with a file this user may not read, where permissions apply.
+func TestDataFileWithoutReadPermissionIsAnError(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("needs file permissions that apply to this user")
+	}
+	path := filepath.Join(t.TempDir(), "flags.json")
+	if err := os.WriteFile(path, []byte(`{"version":1}`), 0o200); err != nil {
+		t.Fatal(err)
+	}
+	for _, mayReplace := range []bool{false, true} {
+		if _, _, err := Open(path, mayReplace); err == nil {
+			t.Errorf("mayReplace=%v: Open went on without reading the file", mayReplace)
+		}
+	}
+}
+
+// A damaged file that cannot be set aside must stop the program; going on
+// with an empty document would overwrite the file at the first save.
+func TestDamagedFileThatCannotMoveIsAnError(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("needs folder permissions that apply to this user")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "flags.json")
+	if err := os.WriteFile(path, []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	os.Chmod(dir, 0o555)
+	defer os.Chmod(dir, 0o755)
+	if s, _, err := Open(path, true); err == nil || s != nil {
+		t.Error("Open went on with an empty document although the damaged file stayed in place")
+	}
+	if raw, _ := os.ReadFile(path); string(raw) != "{not json" {
+		t.Errorf("the damaged file was changed to %q", raw)
+	}
+}
+
+// Names in a file are held to the same rules as names typed in the page.
+func TestNamesInAFileAreCheckedAndTidied(t *testing.T) {
+	doc, err := ParseDocument([]byte(`{"version":1,
+		"folders":[{"id":"d","name":" A\tfolder "}],
+		"sets":[{"id":"s","name":"  A\n set "}],
+		"flags":[{"id":"f","name":" A  flag","setId":"s","lat":0,"lon":0}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Folders[0].Name != "A folder" || doc.Sets[0].Name != "A set" || doc.Flags[0].Name != "A flag" {
+		t.Errorf("names not tidied: %q %q %q", doc.Folders[0].Name, doc.Sets[0].Name, doc.Flags[0].Name)
+	}
+	long := strings.Repeat("x", maxNameLength+1)
+	for name, in := range map[string]string{
+		"empty set name":  `{"version":1,"sets":[{"id":"s","name":" "}]}`,
+		"empty flag name": `{"version":1,"sets":[{"id":"s","name":"S"}],"flags":[{"id":"f","name":"","setId":"s","lat":0,"lon":0}]}`,
+		"long set name":   `{"version":1,"sets":[{"id":"s","name":"` + long + `"}]}`,
+		"long flag name":  `{"version":1,"sets":[{"id":"s","name":"S"}],"flags":[{"id":"f","name":"` + long + `","setId":"s","lat":0,"lon":0}]}`,
+	} {
+		_, err := ParseDocument([]byte(in))
+		if err == nil {
+			t.Errorf("%s: accepted", name)
+			continue
+		}
+		wantInvalid(t, err, "name")
+	}
+}

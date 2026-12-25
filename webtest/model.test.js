@@ -118,5 +118,7 @@ test("parsePair and formatPosition", () => {
   assert.deepEqual(m.parsePair("33.9 S; 18.4 E"), { lat: -33.9, lon: 18.4 });
   assert.equal(m.parsePair("48.8"), null);
   assert.equal(m.parsePair("95, 10"), null);
+  assert.equal(m.parsePair("1, 2, 3"), null); // a third number is a mistake, not ignored
+  assert.equal(m.parsePair("1; 2; 3"), null);
   assert.equal(m.formatPosition({ lat: -33.9, lon: 18.42 }, 2), "33.90° S, 18.42° E");
 });

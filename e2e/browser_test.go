@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -501,6 +502,47 @@ func TestBrowser(t *testing.T) {
 	p.screenshot("5-flat-all")
 	p.clickOn("#view-3d")
 	p.wait("the globe", `flagsMap.mode === "3d"`)
+
+	// A change that fails is reported, and the view then shows what is really
+	// saved: here the flag was deleted elsewhere while this page still showed it.
+	p.clickOn(".row.flag .name")
+	s.call(t, "DELETE", "/api/items/"+flag.ID, nil, nil, 200)
+	p.key("F2", 113, 0)
+	p.wait("the name box", `document.activeElement.matches("input.rename")`)
+	p.typeText("Lost")
+	p.enter()
+	p.wait("the failure to be shown", `document.querySelector("#toast-text").textContent === "that item no longer exists"`)
+	p.wait("the deleted flag to leave the view", "!"+row+` && flagsMap.flags.size === 0`)
+	p.mu.Lock()
+	failed := s.url + "/api/flags/" + flag.ID // expected: reported as a 404 and in the console
+	p.problems = slices.DeleteFunc(p.problems, func(problem string) bool {
+		return problem == "404 for "+failed || strings.Contains(problem, `"url":"`+failed+`"`) && strings.Contains(problem, "404")
+	})
+	p.mu.Unlock()
+
+	// Undoing an import brings back exactly what was there before.
+	beforeImport := read()
+	p.eval(`(() => {
+		const file = new File([JSON.stringify({version: 1, sets: [{id: "i", name: "Imported"}],
+			flags: [{id: "g", name: "Gift", setId: "i", lat: 1, lon: 2}]})], "gift.json");
+		const files = new DataTransfer();
+		files.items.add(file);
+		const input = document.querySelector("#import-file");
+		input.files = files.files;
+		input.dispatchEvent(new Event("change"));
+		return true;
+	})()`, nil)
+	p.wait("the import question", `document.querySelector("#import-dialog").open`)
+	p.clickOn(`#import-dialog button[value="merge"]`)
+	p.wait("the imported flag", row+`?.textContent === "Gift"`)
+	if st := read(); len(st.Sets) != len(beforeImport.Sets)+1 || len(st.Flags) != len(beforeImport.Flags)+1 {
+		t.Errorf("after importing one set and flag: %+v", st)
+	}
+	p.clickOn("#toast-undo")
+	p.wait("the import to be undone", `document.querySelector("#toast-text").textContent.startsWith("Undone")`)
+	if after := read(); fmt.Sprint(after) != fmt.Sprint(beforeImport) {
+		t.Errorf("undoing the import gave\n%+v\nwant\n%+v", after, beforeImport)
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
