@@ -118,10 +118,11 @@ func ParseDocument(raw []byte) (Document, error) {
 		f.Flag.Lat, f.Flag.Lon = *f.Lat, *f.Lon
 		d.Flags = append(d.Flags, f.Flag)
 	}
-	d.replaceUnreachableIDs()
-	if err := d.normalize(); err != nil {
+	// Checked before replacing ids, so that an error names what is in the file.
+	if err := d.check(true); err != nil {
 		return Document{}, err
 	}
+	d.replaceUnreachableIDs()
 	return d, nil
 }
 
@@ -150,14 +151,18 @@ func (d *Document) replaceUnreachableIDs() {
 }
 
 // normalize trims names and checks every rule the rest of the code relies on.
-func (d *Document) normalize() error {
+func (d *Document) normalize() error { return d.check(false) }
+
+// check is normalize, except that it can let the ids pass that
+// replaceUnreachableIDs is about to replace.
+func (d *Document) check(unreachableIDs bool) error {
 	ids := map[string]bool{}
 	claim := func(id string) error {
 		if id == "" {
 			return invalid("an item has no id")
 		}
-		if id == "." || id == ".." || id == "/" {
-			return invalid("the id %q cannot be used", id) // see replaceUnreachableIDs
+		if !unreachableIDs && (id == "." || id == ".." || id == "/") {
+			return invalid("the id %q cannot be used", id)
 		}
 		if ids[id] {
 			return invalid("the id %q is used twice", id)
